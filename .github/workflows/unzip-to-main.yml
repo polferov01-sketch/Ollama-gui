@@ -63,5 +63,5 @@ jobs:
       - name: Commit and push
         run: |
           git add -A
-          git commit -m "Auto-unzip update from ZIP" || echo "No changes to commit"
+          git diff --quiet
           git push origin main
