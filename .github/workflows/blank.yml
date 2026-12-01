@@ -1,9 +1,0 @@
-- name: Find zip file
-  run: |
-    ZIP=$(find . -maxdepth 1 -name "*.zip" | head -1)
-    echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
-
-- name: Extract zip
-  run: |
-    mkdir /tmp/extracted
-    unzip -q "${{ steps.find_zip.outputs.zip }}" -d /tmp/extracted
