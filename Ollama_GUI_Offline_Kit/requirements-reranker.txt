@@ -1,0 +1,5 @@
+# Дополнительные зависимости локального cross-encoder reranker.
+# PyTorch устанавливается отдельным шагом с CUDA 12.6 для Windows x64.
+transformers>=4.45,<5
+sentencepiece>=0.2.0
+safetensors>=0.4.5

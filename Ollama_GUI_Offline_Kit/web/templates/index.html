@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Qwen3 · автономный технический помощник</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="app">
+ <aside id="side" aria-label="Проекты и чаты">
+  <b>Проект</b>
+  <select id="project" aria-label="Текущий проект"></select>
+  <div class="btnrow"><button id="pnew" style="flex:1">+ Проект</button><button id="prename">Переименовать</button><button id="pdelete">Удалить</button></div>
+  <button class="p" id="newchat">+ Новый чат</button>
+  <div id="chats" role="list"></div>
+  <div id="st" aria-live="polite"></div>
+  <button id="bset">Настройки модели</button>
+ </aside>
+ <main>
+  <header>
+   <div class="hl"><button id="bside" class="icon" aria-label="Проекты и чаты" title="Проекты и чаты">☰</button><b id="title">—</b></div>
+   <div class="btnrow"><button id="export">Экспорт MD</button><button id="exporttxt">Экспорт TXT</button><button id="bsources" title="Источники и область поиска">Источники</button><button id="bdocs">База данных</button></div>
+  </header>
+  <div id="msgs" role="log" aria-label="Диалог"></div>
+  <div id="comp">
+   <div id="chips"></div>
+   <div class="row">
+    <button id="att" title="Добавить файл в чат и в базу">Файл</button>
+    <textarea id="inp" rows="1" aria-label="Сообщение" placeholder="Задайте технический вопрос или попросите сравнить документы… (Enter — отправить, Shift+Enter — новая строка)"></textarea>
+    <button class="p" id="send">Отправить</button>
+   </div>
+  </div>
+ </main>
+ <aside id="docs" aria-label="База знаний">
+  <b>База знаний · локально</b>
+  <small class="dim">Гибридный поиск · семантика + точные совпадения</small>
+  <label class="rad"><input type="radio" name="sc" value="all"> Искать по всей базе (отмеченные — в приоритете)</label>
+  <label class="rad"><input type="radio" name="sc" value="selected"> Только по отмеченным</label>
+  <div class="btnrow"><button id="addb" style="flex:1">Добавить файлы</button><button id="addd" style="flex:1">Добавить папку</button></div>
+  <button id="newnote" style="width:100%">+ Запись в базу знаний вручную</button>
+  <button id="reidx" style="width:100%">Переиндексировать всю базу</button>
+  <small id="upl" class="dim" role="status"></small>
+  <a href="/api/feedback" download class="small">Скачать оценки ответов (JSON)</a>
+  <div class="selbar"><label class="inl"><input type="checkbox" id="selall"><span>Все</span></label><small id="selcnt" class="dim"></small><button id="delsel" style="margin-left:auto">Удалить отмеченные</button></div>
+  <div class="btnrow"><input id="dq" class="kin" placeholder="Фильтр по названию…" aria-label="Фильтр по названию" style="flex:1;min-width:0"><select id="dfolder" class="kin" aria-label="Папка" style="max-width:48%"></select></div>
+  <div id="dl"></div>
+ </aside>
+</div>
+
+<dialog id="ndlg">
+ <form onsubmit="return false">
+  <b>Запись в базу знаний</b>
+  <small class="dim" style="display:block;margin:4px 0">Запись индексируется как документ и участвует в поиске по всем вопросам с повышенным приоритетом. Подходит для расшифровок сокращений, проверенных ответов, правил.</small>
+  <label><span>Название</span><input id="ntitle" maxlength="120"></label>
+  <label><span>Текст</span><textarea id="ntext" rows="9"></textarea></label>
+  <div class="dlgbtns"><button type="button" data-close>Отмена</button><button class="p" type="button" id="nsave">Сохранить</button></div>
+ </form>
+</dialog>
+
+<dialog id="dbdlg" class="dbdlg">
+ <div class="dbshell">
+  <div class="dbtop">
+   <div><b>Управление базой знаний</b><small class="dim">Документы проекта · распознанный текст · фрагменты RAG · ручные знания</small></div>
+   <button type="button" data-close aria-label="Закрыть окно">✕</button>
+  </div>
+  <div class="dbactions">
+   <button type="button" id="dbaddfiles" class="p">+ Добавить документы</button>
+   <button type="button" id="dbaddfolder">Добавить папку</button>
+   <button type="button" id="dbaddnote">+ Ручное знание</button>
+   <button type="button" id="dbglossary">Обозначения и сокращения</button>
+   <button type="button" id="dbmanual">Ручные знания · приоритетные</button>
+   <button type="button" id="dbrechunk">Переразбить фрагменты без OCR</button>
+   <button type="button" id="dbreindex">Полная переиндексация</button>
+   <small id="dbstatus" class="dim" role="status"></small>
+  </div>
+  <div class="db-layout">
+   <section class="db-list-col" aria-label="Документы базы">
+    <div class="db-list-head"><b>Документы</b><input id="dbfilter" class="kin" placeholder="Поиск по названию…" aria-label="Поиск документов"></div>
+    <div id="dbdocs"></div>
+   </section>
+   <section class="db-view-col" aria-label="Содержимое документа">
+    <div id="dbempty" class="db-empty"><b>Выберите документ</b><span class="dim">Здесь появятся распознанный текст, страницы и фрагменты, по которым работает RAG.</span></div>
+    <div id="dbdetail" hidden>
+     <div class="db-doc-head">
+      <div><b id="dbdocname">—</b><small id="dbdocmeta" class="dim"></small></div>
+      <div class="btnrow"><button type="button" id="dbanalysis" class="p">Полный анализ</button><button type="button" id="dbopenoriginal">Оригинал</button><button type="button" id="dbrename">Переименовать</button><button type="button" id="dbdelete" class="danger">Удалить</button></div>
+     </div>
+     <div class="dbtabs"><button type="button" class="on" data-dbtab="text">Распознанный текст</button><button type="button" data-dbtab="chunks">Фрагменты RAG</button></div>
+     <section id="dbtextpane" class="db-content">
+      <pre id="dbtext" class="dbtext"></pre>
+      <div class="dbmore-row"><small id="dbtextmeta" class="dim"></small><button type="button" id="dbmoretext">Показать следующую часть</button></div>
+     </section>
+     <section id="dbchunkpane" class="db-content" hidden>
+      <div id="dbchunks"></div>
+      <div class="dbmore-row"><small id="dbchunkmeta" class="dim"></small><button type="button" id="dbmorechunks">Показать ещё фрагменты</button></div>
+     </section>
+    </div>
+   </section>
+  </div>
+ </div>
+</dialog>
+
+<dialog id="manualdlg" class="glossarydlg">
+ <form onsubmit="return false">
+  <div class="dbtop"><div><b>Ручные знания · приоритетные</b><small class="dim">При противоречии с документами эти записи имеют приоритет. Используйте только проверенные сведения.</small></div><button type="button" data-close aria-label="Закрыть ручные знания">✕</button></div>
+  <div class="glossaryform"><input type="hidden" id="manualid">
+   <label><span>Название</span><input id="manualtitle" maxlength="160" placeholder="Краткое название знания"></label>
+   <label><span>Текст знания</span><textarea id="manualtext" rows="6" maxlength="20000" placeholder="Проверенное значение, правило или уточнение"></textarea></label>
+   <div class="dlgbtns"><button type="button" id="manualreset">Очистить</button><button type="button" class="p" id="manualsave">Добавить ручное знание</button></div>
+  </div>
+  <div class="glossary-list-head"><b>Приоритетные записи проекта</b><input id="manualfilter" class="kin" placeholder="Фильтр…" aria-label="Фильтр ручных знаний"></div>
+  <div id="manuallist" class="glossary-list"></div>
+ </form>
+</dialog>
+
+<dialog id="analysisdlg" class="analysisdlg">
+ <div class="analysis-shell">
+  <div class="dbtop"><div><b id="analysis-title">Полный анализ документа</b><small class="dim">Последовательная обработка всех текстовых страниц с последующим сведением результатов</small></div><button type="button" data-close aria-label="Закрыть окно">✕</button></div>
+  <div class="analysis-body">
+   <div id="analysis-status" class="analysis-status">Анализ ещё не запускался.</div>
+   <div class="analysis-progress"><div id="analysis-progressbar"></div></div>
+   <div id="analysis-coverage" class="analysis-coverage"></div>
+   <section id="analysis-result" class="analysis-result" hidden></section>
+  </div>
+  <div class="dlgbtns analysis-actions"><button type="button" data-close>Закрыть</button><button type="button" id="analysis-copy" hidden>Копировать отчёт</button><button type="button" class="p" id="analysis-start">Запустить полный анализ</button></div>
+ </div>
+</dialog>
+
+<dialog id="glossarydlg" class="glossarydlg">
+ <form onsubmit="return false">
+  <div class="dbtop"><div><b>База обозначений и аббревиатур</b><small class="dim">Записи из этого справочника автоматически подмешиваются в контекст при совпадении с вопросом.</small></div><button type="button" data-close aria-label="Закрыть справочник">✕</button></div>
+  <div class="glossaryform">
+   <input type="hidden" id="glossaryid">
+   <label><span>Обозначение / сокращение</span><input id="glossterm" maxlength="100" placeholder="Например: КИПиА, ГТД-01, РВД"></label>
+   <label><span>Расшифровка / значение</span><textarea id="glossexpansion" rows="3" maxlength="2000" placeholder="Полное название и значение в контексте проекта"></textarea></label>
+   <label><span>Примечание</span><textarea id="glossnotes" rows="2" maxlength="3000" placeholder="Необязательное уточнение, единицы измерения, область применения…"></textarea></label>
+   <div class="dlgbtns"><button type="button" id="glossreset">Очистить форму</button><button type="button" class="p" id="glosssave">Добавить запись</button></div>
+  </div>
+  <div class="glossary-list-head"><b>Записи проекта</b><input id="glossfilter" class="kin" placeholder="Фильтр…" aria-label="Фильтр обозначений"></div>
+  <div id="glossarylist" class="glossary-list"></div>
+ </form>
+</dialog>
+
+<dialog id="dlg">
+ <form onsubmit="return false">
+  <b>Настройки</b>
+  <div id="fm"></div>
+  <h4>Пресеты Qwen3</h4>
+  <div class="btnrow wrap"><button type="button" id="p1">С размышлением</button><button type="button" id="p2">Без размышления</button><button type="button" id="p3">Сбросить всё</button></div>
+  <div class="dlgbtns"><button type="button" data-close>Закрыть</button><button class="p" type="button" id="ssave">Сохранить</button></div>
+ </form>
+</dialog>
+
+<div id="toast" role="status" aria-live="polite"></div>
+<input type="file" id="file" multiple hidden accept=".pdf,.doc,.docx,.xlsx,.xlsm,.txt,.md,.png,.jpg,.jpeg,.tif,.tiff,.bmp">
+<input type="file" id="dir" webkitdirectory multiple hidden>
+<script src="/static/md.js"></script>
+<script src="/static/app.js" defer></script>
+</body>
+</html>
