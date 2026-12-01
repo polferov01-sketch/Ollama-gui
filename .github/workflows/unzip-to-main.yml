@@ -3,27 +3,27 @@ name: Unzip updates to main
 on:
   push:
     branches:
-      - updates  # Срабатывает при пуше в ветку updates
+      - updates
 
 jobs:
   unzip-and-replace-main:
     runs-on: ubuntu-latest
     permissions:
-      contents: write  # Обязательно: разрешение на пуш в репозиторий
+      contents: write
 
     steps:
       - name: Checkout updates branch
         uses: actions/checkout@v4
         with:
           ref: updates
-          fetch-depth: 0  # Нужно для переключения на main и пуша
+          fetch-depth: 0
 
-      - name: Find zip file
+      - name: Find zip file (any depth)
         id: find_zip
         run: |
-          ZIP=$(find . -maxdepth 1 -name "*.zip" | head -1)
+          ZIP=$(find . -path ./.git -prune -o -name "*.zip" -print | head -1)
           if [ -z "$ZIP" ]; then
-            echo "❌ No zip file found in the root of the updates branch."
+            echo "❌ No zip file found anywhere in updates branch."
             exit 1
           fi
           echo "Found: $ZIP"
@@ -31,37 +31,38 @@ jobs:
 
       - name: Extract zip into staging directory
         run: |
-          mkdir /tmp/extracted
-          unzip -q "${{ steps.find_zip.outputs.zip }}" -d /tmp/extracted
-          
-          # Если внутри архива одна корневая папка — «поднимаем» её содержимое наверх
-          CONTENTS=$(ls /tmp/extracted)
-          COUNT=$(echo "$CONTENTS" | wc -l)
-          if [ "$COUNT" -eq 1 ] && [ -d "/tmp/extracted/$CONTENTS" ]; then
-            mv /tmp/extracted/"$CONTENTS"/* /tmp/extracted/
-            mv /tmp/extracted/"$CONTENTS"/.[!.]* /tmp/extracted/ 2>/dev/null || true
-            rmdir /tmp/extracted/"$CONTENTS" 2>/dev/null || true
+          rm -rf /tmp/extracted && mkdir -p /tmp/extracted
+          unzip -o "${{ steps.find_zip.outputs.zip }}" -d /tmp/extracted
+          echo "=== Extracted tree ==="
+          find /tmp/extracted -maxdepth 2 | head -50
+          COUNT=$(find /tmp/extracted -type f | wc -l)
+          echo "Files extracted: $COUNT"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "❌ ZIP extracted 0 files."
+            exit 1
           fi
-          
-          echo "Extracted contents:"
-          ls /tmp/extracted
 
       - name: Configure git
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Reset main to extracted content
+      - name: Switch to main and replace content
         run: |
+          git reset --hard
           git checkout main
-          # Удаляем всё, кроме .git
+          git pull origin main --rebase || true
           find . -maxdepth 1 ! -name '.git' ! -name '.' -exec rm -rf {} +
-          # Копируем распакованное
-          cp -r /tmp/extracted/* .
-          cp -r /tmp/extracted/.[!.]* . 2>/dev/null || true
+          cp -a /tmp/extracted/. .
+          echo "=== main after copy ==="
+          ls -la
 
       - name: Commit and push
         run: |
           git add -A
-          git diff --quiet
+          if git diff --cached --quiet; then
+            echo "ℹ️ No changes to commit — extracted content identical to main."
+            exit 0
+          fi
+          git commit -m "Auto-unzip update from ZIP"
           git push origin main
