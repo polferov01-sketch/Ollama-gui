@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 import struct
+import threading
 
 from core.database import Database
 from core.document_extraction import Cancelled
@@ -42,10 +43,21 @@ class DocumentProcessorTests(unittest.TestCase):
         processor = make_processor()
         lock = processor.document_lock(3)
         lock.acquire()
+        errors = []
+        def contend():
+            try:
+                acquired = processor.lock_document(3, timeout=0.02)
+            except TimeoutError as error:
+                errors.append(str(error))
+            else:
+                acquired.release()
+        thread = threading.Thread(target=contend)
         try:
-            with self.assertRaisesRegex(TimeoutError, "Документ ещё обрабатывается"):
-                processor.lock_document(3, timeout=0.01)
-            self.assertTrue(lock.locked())
+            thread.start()
+            thread.join(timeout=1)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(errors), 1)
+            self.assertIn("Документ ещё обрабатывается", errors[0])
         finally:
             lock.release()
 
@@ -209,9 +221,11 @@ class DocumentProcessingDatabaseTests(unittest.TestCase):
 
     def test_failed_rechunk_rolls_back_old_chunks_and_identifiers(self):
         doc_id, old_chunk_id = self.add_ready_document_with_old_chunk()
-        processor = self.make_processor(lambda _text: [(None, "invalid-normalized-identifier")])
+        def fail_identifier(_text):
+            raise RuntimeError("simulated identifier indexing failure")
+        processor = self.make_processor(fail_identifier)
         processor.rechunk_docs.add(doc_id)
-        with self.assertRaises(Exception):
+        with self.assertRaisesRegex(RuntimeError, "simulated identifier indexing failure"):
             processor.process(doc_id)
 
         self.assertEqual(
