@@ -55,7 +55,7 @@ class KnowledgeEngineTests(unittest.TestCase):
 
         response = service.retrieve(request)
 
-        self.assertEqual(calls, [[
+        self.assertEqual(calls, [(
             [0.1, 0.2, 0.3],
             frozenset({3, 8}),
             {8: 0.15},
@@ -63,7 +63,7 @@ class KnowledgeEngineTests(unittest.TestCase):
             0.24,
             "bearing temperature",
             "temperature",
-        ]])
+        )])
         self.assertEqual(response.query, "bearing temperature")
         self.assertEqual(
             response.hits,
