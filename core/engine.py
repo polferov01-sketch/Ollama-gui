@@ -1579,14 +1579,6 @@ class H(BaseHTTPRequestHandler):
 
 
 
-ANALYSIS_LOCK = threading.Lock()
-ANALYSIS_ACTIVE = set()
-
-def _analysis_update(run_id, **fields):
-    fields["updated"] = time.time()
-    sets = ",".join(f"{k}=?" for k in fields)
-    q(f"UPDATE document_analysis_runs SET {sets} WHERE id=?", tuple(fields.values()) + (run_id,))
-
 def _analysis_chat(prompt, settings):
     options = {"temperature": 0.2, "top_p": 0.85, "num_ctx": int(settings.get("num_ctx", 8192)), "num_predict": min(1200, max(700, int(settings.get("num_predict", 1000) or 1000)))}
     payload = {"model": settings["chat_model"], "stream": False, "think": False,
@@ -1609,98 +1601,24 @@ def _analysis_chat(prompt, settings):
         raise RuntimeError("Модель вернула пустой результат анализа")
     return message
 
+from core.document_analysis import DocumentAnalyzer  # noqa: E402
+
+ANALYZER = DocumentAnalyzer(
+    query=q, settings=S, chat=_analysis_chat,
+    pages_from_fulltext=pages_from_fulltext,
+)
+ANALYSIS_LOCK = ANALYZER.lock
+ANALYSIS_ACTIVE = ANALYZER.active
+
+def _analysis_update(run_id, **fields):
+    return ANALYZER.update(run_id, **fields)
+
 def _run_document_analysis(run_id, doc_id, project_id):
-    try:
-        rows = q("SELECT name,fulltext,pages FROM documents WHERE id=? AND project_id=? AND status='ready'", (doc_id, project_id))
-        if not rows or not (rows[0].get("fulltext") or "").strip():
-            raise RuntimeError("Документ не найден или в нём отсутствует извлечённый текст")
-        doc = rows[0]
-        pages = pages_from_fulltext(doc["fulltext"])
-        pages_with_text = [int(p) for p, t in pages if p and (t or "").strip()]
-        pages_without_text = [int(p) for p, t in pages if p and not (t or "").strip()]
-        # Группируем последовательные страницы, не выбрасывая ни одного непустого блока.
-        groups, current, chars = [], [], 0
-        for page_no, page_text in pages:
-            page_text = (page_text or "").strip()
-            if not page_text: continue
-            if current and (len(current) >= 5 or chars + len(page_text) > 11500):
-                groups.append(current); current, chars = [], 0
-            current.append((page_no, page_text)); chars += len(page_text)
-        if current: groups.append(current)
-        if not groups: raise RuntimeError("Не удалось выделить текстовые разделы")
-        q("UPDATE document_analysis_runs SET total=?,status='running',phase='Анализ разделов',updated=? WHERE id=?", (len(groups), time.time(), run_id))
-        section_results = []
-        for index, group in enumerate(groups, 1):
-            if not q("SELECT id FROM document_analysis_runs WHERE id=?", (run_id,)):
-                raise RuntimeError("Анализ отменён: документ или запись анализа удалены")
-            start_page = next((p for p, _ in group if p), None)
-            end_page = next((p for p, _ in reversed(group) if p), start_page)
-            body = "\n\n".join((f"[Страница {p}]\n" if p else "") + t for p, t in group)
-            prompt = (f"Документ: {doc['name']}\nРаздел {index} из {len(groups)}; страницы {start_page or '?'}–{end_page or '?'}\n\n"
-                      "Проанализируй этот фрагмент документа. Верни структурированный результат с разделами: "
-                      "1) Основное содержание; 2) Факты, параметры и числовые значения (с единицами); "
-                      "3) Операции, требования и ограничения; 4) Обозначения и сокращения; "
-                      "5) Связи с другими разделами/ссылки; 6) Неясности и недостающие данные. "
-                      "Не делай выводов за пределами текста. Сохраняй номера страниц.\n\nТЕКСТ:\n" + body)
-            q("INSERT OR REPLACE INTO document_analysis_sections(run_id,section_no,page_start,page_end,status,summary) VALUES(?,?,?,?,?,?)",
-              (run_id, index, start_page, end_page, "running", ""))
-            summary = _analysis_chat(prompt, dict(S))
-            q("UPDATE document_analysis_sections SET status='done',summary=? WHERE run_id=? AND section_no=?", (summary, run_id, index))
-            section_results.append({"section": index, "page_start": start_page, "page_end": end_page, "summary": summary})
-            _analysis_update(run_id, progress=index, phase=f"Обработано разделов: {index}/{len(groups)}")
-        _analysis_update(run_id, phase="Иерархическое сведение результатов")
-        # Сначала сводим соседние группы по 5 разделов, затем повторяем, пока сводка не станет компактной.
-        # Это не даёт 100+ страницам превратить финальный запрос в один чрезмерно длинный prompt.
-        level = [{"label": f"раздел {x['section']}", "pages": f"{x['page_start']}–{x['page_end']}", "text": x["summary"]} for x in section_results]
-        level_no = 1
-        while len(level) > 5:
-            reduced = []
-            for offset in range(0, len(level), 5):
-                batch = level[offset:offset + 5]
-                material = "\n\n".join(f"{x['label']} (стр. {x['pages']}):\n{x['text']}" for x in batch)
-                prompt = (f"Документ: {doc['name']}. Уровень сводки {level_no}.\n"
-                          "Сведи следующие аналитические сводки в одну компактную промежуточную сводку. "
-                          "Сохрани все значимые числовые параметры, обозначения, требования, зависимости, противоречия и номера страниц. "
-                          "Не добавляй внешние сведения и не теряй оговорки. Объём — не более 700 слов.\n\n" + material)
-                text_out = _analysis_chat(prompt, dict(S))
-                reduced.append({"label": f"сводка уровня {level_no}, блок {offset // 5 + 1}",
-                                "pages": f"{batch[0]['pages']} … {batch[-1]['pages']}", "text": text_out})
-            level = reduced
-            level_no += 1
-            _analysis_update(run_id, phase=f"Сведение уровня {level_no}")
-        compact = "\n\n".join(f"{x['label']} (стр. {x['pages']}):\n{x['text']}" for x in level)
-        final_prompt = (f"Документ: {doc['name']}\nПроанализировано разделов: {len(groups)}.\n\n"
-                        "Сведи результаты в целостный технический обзор. Не теряй противоречия между разделами и не сглаживай их. "
-                        "Структура: 1) Назначение и общая структура; 2) Ключевые технические сведения; "
-                        "3) Параметры и требования; 4) Обозначения; 5) Межраздельные зависимости; "
-                        "6) Противоречия и пробелы; 7) Указатель важных сведений по страницам. "
-                        "Не добавляй внешние сведения. Если результат не помещается, приоритизируй точность и ссылки на страницы.\n\n" + compact)
-        final = _analysis_chat(final_prompt, dict(S))
-        coverage = [{"section": x["section"], "page_start": x["page_start"], "page_end": x["page_end"], "status": "done"} for x in section_results]
-        coverage.extend({"section": None, "page_start": p, "page_end": p, "status": "no_text"} for p in pages_without_text)
-        result = {"document": doc["name"], "pages_detected": int(doc.get("pages") or len(pages)),
-                  "pages_with_text": pages_with_text, "pages_without_text": pages_without_text,
-                  "sections_processed": len(groups), "coverage": coverage,
-                  "section_results": section_results, "final": final}
-        _analysis_update(run_id, status="done", progress=len(groups), total=len(groups), phase="Завершено", result=json.dumps(result, ensure_ascii=False), error="")
-    except Exception as exc:
-        logging.exception("Document analysis run %s failed", run_id)
-        _analysis_update(run_id, status="error", error=str(exc)[:1000], phase="Ошибка")
-    finally:
-        with ANALYSIS_LOCK: ANALYSIS_ACTIVE.discard(run_id)
+    return ANALYZER.run(run_id, doc_id, project_id)
 
 def start_document_analysis(doc_id, project_id):
-    rows = q("SELECT id FROM documents WHERE id=? AND project_id=? AND status='ready'", (doc_id, project_id))
-    if not rows: raise ValueError("Документ не готов к анализу или не принадлежит текущему проекту")
-    with ANALYSIS_LOCK:
-        active = [r for r in q("SELECT id FROM document_analysis_runs WHERE doc_id=? AND status IN ('queued','running')", (doc_id,))]
-        if active: return active[0]["id"]
-        now = time.time()
-        rid = q("INSERT INTO document_analysis_runs(doc_id,project_id,status,model,created,updated) VALUES(?,?,?,?,?,?)",
-                (doc_id, project_id, "queued", S["chat_model"], now, now), True)
-        ANALYSIS_ACTIVE.add(rid)
-        threading.Thread(target=_run_document_analysis, args=(rid, doc_id, project_id), daemon=True, name=f"doc-analysis-{rid}").start()
-        return rid
+    return ANALYZER.start(doc_id, project_id)
+
 
 @route("GET", "/")
 def _(h, m, qs):
