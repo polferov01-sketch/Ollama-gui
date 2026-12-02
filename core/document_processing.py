@@ -183,13 +183,29 @@ class DocumentProcessor:
             connection.close()
         self.bump(doc_id)
 
-    def worker(self):
-        while True:
+    def worker(self, stop_event=None):
+        """Обрабатывает очередь до сигнала остановки.
+
+        Без stop_event сохраняется прежнее поведение бесконечного worker для
+        совместимых точек входа. При штатной остановке текущая задача завершается,
+        а новые задачи из очереди не запускаются.
+        """
+        while stop_event is None or not stop_event.is_set():
             try:
-                doc_id = self.jobs.get()
+                doc_id = self.jobs.get(timeout=0.5)
+            except queue.Empty:
+                continue
             except Exception:
                 logging.exception("Неожиданная ошибка worker-потока при получении задания")
                 continue
+
+            # Сигнал мог прийти между проверкой цикла и получением задания.
+            # Возвращаем задачу в очередь, чтобы обработать её как ожидающую.
+            if stop_event is not None and stop_event.is_set():
+                self.jobs.put(doc_id)
+                self.jobs.task_done()
+                break
+
             try:
                 with self.document_lock(doc_id):
                     self.process(doc_id)
@@ -229,3 +245,38 @@ class DocumentProcessor:
                     self.jobs.task_done()
                 except Exception:
                     logging.exception("Не удалось отметить задание %s завершённым", doc_id)
+
+        if stop_event is not None and stop_event.is_set():
+            # Обычные документы уже имеют status='queued'/'processing' в SQLite
+            # и будут восстановлены при следующем запуске. Переразбиение не меняет
+            # status='ready', поэтому очищаем только его временную отметку прогресса.
+            while True:
+                try:
+                    pending_id = self.jobs.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    try:
+                        pending_id = int(pending_id)
+                    except (TypeError, ValueError):
+                        logging.error("Пропущено некорректное задание в очереди при остановке: %r", pending_id)
+                        continue
+                    if pending_id in self.rechunk_docs:
+                        try:
+                            self.query(
+                                "UPDATE documents SET progress='',error=NULL "
+                                "WHERE id=? AND status='ready'",
+                                (pending_id,),
+                            )
+                        except Exception:
+                            logging.exception(
+                                "Не удалось очистить отметку незавершённого переразбиения документа %s",
+                                pending_id,
+                            )
+                        finally:
+                            self.rechunk_docs.discard(pending_id)
+                finally:
+                    try:
+                        self.jobs.task_done()
+                    except Exception:
+                        logging.exception("Не удалось отметить ожидающее задание завершённым")

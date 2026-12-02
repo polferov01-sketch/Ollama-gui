@@ -6,14 +6,19 @@ from core.application import Application
 
 
 class FakeThread:
-    def __init__(self, target, daemon, name=None):
+    def __init__(self, target, daemon, name=None, args=()):
         self.target = target
         self.daemon = daemon
         self.name = name
+        self.args = args
         self.started = False
+        self.joined = False
 
     def start(self):
         self.started = True
+
+    def join(self):
+        self.joined = True
 
 
 class FakeTimer(FakeThread):
@@ -61,6 +66,8 @@ class ApplicationTests(unittest.TestCase):
         engine.index.return_value = {"ids": [1, 2]}
         engine.make_server.return_value = (FakeServer(), 8765)
         engine.release_single_instance = Mock()
+        engine.wait_for_verifications = Mock()
+        runtime.document_analyzer.wait_for_idle = Mock()
         return engine
 
     def test_startup_order_and_cleanup(self):
@@ -117,10 +124,16 @@ class ApplicationTests(unittest.TestCase):
         )
         self.assertEqual([call.args[0] for call in runtime.document_processor.jobs.put.call_args_list], [17, 18])
         self.assertEqual([thread.name for thread in threads], ["document-worker", "index-prewarm"])
-        self.assertTrue(all(thread.daemon and thread.started for thread in threads))
+        self.assertTrue(all(thread.daemon and thread.started and thread.joined for thread in threads))
+        self.assertEqual(len(threads[0].args), 1)
+        self.assertTrue(threads[0].args[0].is_set())
         engine.make_server.return_value[0].serve_forever
         self.assertTrue(engine.make_server.return_value[0].served)
         self.assertTrue(engine.make_server.return_value[0].closed)
+        self.assertFalse(engine.make_server.return_value[0].daemon_threads)
+        self.assertTrue(engine.make_server.return_value[0].block_on_close)
+        runtime.document_analyzer.wait_for_idle.assert_called_once_with()
+        engine.wait_for_verifications.assert_called_once_with()
         self.assertEqual(len(timers), 1)
         self.assertTrue(timers[0].cancelled)
         engine.release_single_instance.assert_called_once_with()
@@ -133,6 +146,8 @@ class ApplicationTests(unittest.TestCase):
         runtime.settings_store.migrate.assert_not_called()
         runtime.database.backup.assert_not_called()
         runtime.initialize_database.assert_not_called()
+        runtime.document_analyzer.wait_for_idle.assert_not_called()
+        engine.wait_for_verifications.assert_not_called()
         engine.release_single_instance.assert_not_called()
 
     def test_server_creation_failure_releases_single_instance_lock(self):

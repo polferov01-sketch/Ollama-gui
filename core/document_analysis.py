@@ -21,6 +21,7 @@ class DocumentAnalyzer:
         self.thread_factory = thread_factory or threading.Thread
         self.lock = threading.Lock()
         self.active = set()
+        self.threads = {}
 
     def update(self, run_id, **fields):
         """Атомарно обновляет поля запуска и время последнего изменения."""
@@ -199,6 +200,7 @@ class DocumentAnalyzer:
         finally:
             with self.lock:
                 self.active.discard(run_id)
+                self.threads.pop(run_id, None)
 
     def start(self, doc_id, project_id):
         """Создаёт один запуск на документ и запускает фоновый поток."""
@@ -230,9 +232,24 @@ class DocumentAnalyzer:
                     target=self.run, args=(run_id, doc_id, project_id),
                     daemon=True, name=f"doc-analysis-{run_id}",
                 )
+                self.threads[run_id] = thread
                 thread.start()
             except Exception as exc:
+                self.threads.pop(run_id, None)
                 self.active.discard(run_id)
                 self.update(run_id, status="error", error=str(exc)[:1000], phase="Ошибка запуска")
                 raise
             return run_id
+
+    def wait_for_idle(self):
+        """Ожидает завершения всех запущенных анализов и очищает их записи."""
+        while True:
+            with self.lock:
+                pending = list(self.threads.items())
+            if not pending:
+                return
+            for run_id, thread in pending:
+                thread.join()
+                with self.lock:
+                    if self.threads.get(run_id) is thread:
+                        self.threads.pop(run_id, None)

@@ -722,6 +722,23 @@ def compact_sources(src, limit=600):
 
 # ───────────────────────── Проверка ответа по первоисточникам ─────────────────────────
 VERIFY_ACTIVE = set()   # id сообщений, проверка которых идёт прямо сейчас
+_VERIFY_THREADS = {}
+_VERIFY_THREADS_LOCK = threading.Lock()
+
+
+def wait_for_verifications():
+    """Дожидается завершения фоновых проверок ответов перед закрытием БД."""
+    while True:
+        with _VERIFY_THREADS_LOCK:
+            pending = list(_VERIFY_THREADS.items())
+        if not pending:
+            return
+        for mid, thread in pending:
+            thread.join()
+            with _VERIFY_THREADS_LOCK:
+                if _VERIFY_THREADS.get(mid) is thread:
+                    _VERIFY_THREADS.pop(mid, None)
+
 
 from core.answer_verification import AnswerVerifier  # noqa: E402
 
@@ -755,6 +772,8 @@ def _verify_job(mid, answer, src, settings):
             q("UPDATE messages SET stats=? WHERE id=?", (json.dumps(st, ensure_ascii=False), mid))
     finally:
         VERIFY_ACTIVE.discard(mid)
+        with _VERIFY_THREADS_LOCK:
+            _VERIFY_THREADS.pop(mid, None)
 
 def fix_stats(mid, raw):
     """Разбирает stats сообщения; «висящая» проверка (приложение перезапускали) помечается как прерванная."""
@@ -1698,7 +1717,27 @@ def _(h, m, qs):
         if verify_async:
             # Проверка идёт в фоне: ответ и «Готово» отправляются сразу, интерфейс не блокируется, результат приходит опросом.
             VERIFY_ACTIVE.add(mid)
-            threading.Thread(target=_verify_job, args=(mid, content, src, settings), daemon=True).start()
+            verify_thread = threading.Thread(
+                target=_verify_job, args=(mid, content, src, settings),
+                daemon=True, name=f"answer-verification-{mid}",
+            )
+            with _VERIFY_THREADS_LOCK:
+                _VERIFY_THREADS[mid] = verify_thread
+            try:
+                verify_thread.start()
+            except Exception as exc:
+                with _VERIFY_THREADS_LOCK:
+                    _VERIFY_THREADS.pop(mid, None)
+                VERIFY_ACTIVE.discard(mid)
+                stats.pop("verifying", None)
+                stats["verification"] = {
+                    "status": "error",
+                    "summary": f"Не удалось запустить проверку ответа: {str(exc)[:250]}",
+                    "claims": [],
+                }
+                q("UPDATE messages SET stats=? WHERE id=?",
+                  (json.dumps(stats, ensure_ascii=False), mid))
+                logging.exception("Не удалось запустить фоновую проверку ответа")
     if not disconnected:
         soft({"t": "done", "stats": stats, "id": mid})
 

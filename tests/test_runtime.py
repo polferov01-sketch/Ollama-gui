@@ -5,6 +5,23 @@ from core import engine
 
 
 class RuntimeContextTests(unittest.TestCase):
+    def test_wait_for_verifications_joins_registered_threads(self):
+        class FinishedThread:
+            def __init__(self):
+                self.joined = False
+            def join(self):
+                self.joined = True
+
+        thread = FinishedThread()
+        engine._VERIFY_THREADS.clear()
+        with engine._VERIFY_THREADS_LOCK:
+            engine._VERIFY_THREADS[999999] = thread
+
+        engine.wait_for_verifications()
+
+        self.assertTrue(thread.joined)
+        self.assertNotIn(999999, engine._VERIFY_THREADS)
+
     def test_context_reuses_existing_engine_objects(self):
         first = engine.create_runtime_context()
         second = engine.create_runtime_context()

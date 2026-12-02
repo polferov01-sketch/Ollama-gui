@@ -17,10 +17,14 @@ class FakeThread:
         self.daemon = daemon
         self.name = name
         self.started = False
+        self.joined = False
         self.instances.append(self)
 
     def start(self):
         self.started = True
+
+    def join(self):
+        self.joined = True
 
 
 class DocumentAnalyzerTests(unittest.TestCase):
@@ -72,6 +76,15 @@ class DocumentAnalyzerTests(unittest.TestCase):
         self.assertTrue(thread.daemon)
         self.assertEqual(thread.name, f"doc-analysis-{run_id}")
         self.assertEqual(thread.args, (run_id, self.doc_id, self.project_id))
+
+    def test_wait_for_idle_joins_and_clears_tracked_threads(self):
+        run_id = self.analyzer.start(self.doc_id, self.project_id)
+        thread = FakeThread.instances[0]
+
+        self.analyzer.wait_for_idle()
+
+        self.assertTrue(thread.joined)
+        self.assertNotIn(run_id, self.analyzer.threads)
 
     def test_start_reuses_existing_queued_run_without_duplicate_thread(self):
         existing_id = self.create_run()

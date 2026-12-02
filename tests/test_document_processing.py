@@ -84,6 +84,49 @@ class DocumentProcessorTests(unittest.TestCase):
         self.assertIn("status='ready'", calls[0][0])
 
 
+    def test_worker_stops_after_active_job_and_preserves_pending_database_work(self):
+        processor = make_processor()
+        started = threading.Event()
+        finish = threading.Event()
+        processed = []
+        queries = []
+
+        def process(doc_id):
+            processed.append(doc_id)
+            started.set()
+            self.assertTrue(finish.wait(timeout=2))
+
+        processor.process = process
+        processor.query = lambda sql, args=(): queries.append((sql, args)) or []
+        processor.jobs.put(1)  # выполняющаяся обычная задача
+        processor.jobs.put(2)  # ожидающее переразбиение
+        processor.jobs.put(3)  # обычный документ со статусом queued
+        processor.rechunk_docs.add(2)
+
+        stop_event = threading.Event()
+        thread = threading.Thread(target=processor.worker, args=(stop_event,))
+        thread.start()
+        self.assertTrue(started.wait(timeout=2))
+        stop_event.set()
+        finish.set()
+        thread.join(timeout=3)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(processed, [1])
+        self.assertEqual(processor.jobs.qsize(), 0)
+        self.assertNotIn(2, processor.rechunk_docs)
+        self.assertEqual(
+            queries,
+            [(
+                "UPDATE documents SET progress='',error=NULL "
+                "WHERE id=? AND status='ready'",
+                (2,),
+            )],
+        )
+        # Проверяем, что task_done вызван для активной и всех снятых с очереди задач.
+        processor.jobs.join()
+
+
 class DocumentProcessingDatabaseTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

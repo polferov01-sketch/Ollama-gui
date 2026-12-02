@@ -25,8 +25,8 @@ class Application:
         self.timer_factory = timer_factory
         self.browser_open = browser_open
 
-    def _start_thread(self, target, *, name=None):
-        thread = self.thread_factory(target=target, daemon=True, name=name)
+    def _start_thread(self, target, *, name=None, args=()):
+        thread = self.thread_factory(target=target, args=args, daemon=True, name=name)
         thread.start()
         return thread
 
@@ -35,6 +35,9 @@ class Application:
         runtime = engine.create_runtime_context()
         server = None
         browser_timer = None
+        worker_stop = threading.Event()
+        worker_thread = None
+        prewarm_thread = None
         lock_acquired = False
 
         try:
@@ -65,7 +68,11 @@ class Application:
             for row in engine.q("SELECT id FROM documents WHERE status IN ('queued','processing')"):
                 runtime.document_processor.jobs.put(row["id"])
 
-            self._start_thread(runtime.document_processor.worker, name="document-worker")
+            worker_thread = self._start_thread(
+                runtime.document_processor.worker,
+                name="document-worker",
+                args=(worker_stop,),
+            )
 
             def prewarm_index():
                 # Первая полная сборка индекса выполняется в фоне при старте.
@@ -80,9 +87,14 @@ class Application:
                 except Exception:
                     logging.exception("Не удалось заранее построить индекс эмбеддингов")
 
-            self._start_thread(prewarm_index, name="index-prewarm")
+            prewarm_thread = self._start_thread(prewarm_index, name="index-prewarm")
 
             server, port = engine.make_server()
+            # ThreadingHTTPServer normally uses daemon request threads. Make
+            # server_close wait for active handlers so no request can enqueue
+            # new work after the worker has begun shutting down.
+            server.daemon_threads = False
+            server.block_on_close = True
             url = f"http://127.0.0.1:{port}"
             print("Интерфейс:", url, "(Ctrl+C — выход)")
 
@@ -99,10 +111,26 @@ class Application:
                 browser_timer.cancel()
             if server is not None:
                 try:
+                    # Закрываем HTTP transport до остановки worker: активные
+                    # обработчики запросов успевают завершить постановку задач.
                     server.server_close()
                 except Exception:
                     logging.exception("Не удалось закрыть HTTP-сервер")
+
+            worker_stop.set()
             if lock_acquired:
+                # Не освобождаем межпроцессную блокировку, пока фоновые потоки ещё
+                # могут обращаться к SQLite. Текущая задача завершается, ожидающие
+                # persistent jobs будут восстановлены из БД при следующем запуске.
+                if worker_thread is not None:
+                    worker_thread.join()
+                runtime.document_analyzer.wait_for_idle()
+                wait_for_verifications = getattr(engine, "wait_for_verifications", None)
+                if callable(wait_for_verifications):
+                    wait_for_verifications()
+                if prewarm_thread is not None:
+                    prewarm_thread.join()
+
                 release = getattr(engine, "release_single_instance", None)
                 if callable(release):
                     release()
