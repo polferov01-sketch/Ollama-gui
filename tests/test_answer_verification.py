@@ -64,8 +64,8 @@ class AnswerVerifierTests(unittest.TestCase):
         }
         verifier, calls = self.make_verifier(response)
         sources = [
-            {"name": "Первый документ", "text": "Другая информация о температуре."},
-            {"name": "Второй документ", "page": 4, "text": "The pressure is 10 bar under nominal conditions."},
+            {"name": "Первый документ", "text": "Другая информация о температуре в этом техническом документе и условиях эксплуатации оборудования."},
+            {"name": "Второй документ", "page": 4, "text": "The pressure is 10 bar under nominal conditions. This value is specified in the equipment operating requirements and applies during normal continuous operation."},
         ]
 
         result = verifier.verify("Давление равно 10 bar [2].", sources, {
@@ -95,7 +95,7 @@ class AnswerVerifierTests(unittest.TestCase):
         verifier, _calls = self.make_verifier(response)
 
         result = verifier.verify("Устройство работает при 10 bar [1].", [
-            {"name": "Паспорт", "text": "Рабочее давление: 10 bar."},
+            {"name": "Паспорт", "text": "Рабочее давление: 10 bar. Это значение указано в техническом паспорте оборудования и относится к штатному режиму эксплуатации при соблюдении условий производителя."},
         ], {"num_ctx": 8192, "chat_model": "chat", "keep_alive": "5m"})
 
         self.assertEqual(result["claims"][0]["status"], "partial")
@@ -105,7 +105,7 @@ class AnswerVerifierTests(unittest.TestCase):
     def test_ollama_failure_releases_outer_gate(self):
         verifier, calls = self.make_verifier(oll_error=RuntimeError("offline"))
 
-        result = verifier.verify("Факт", [{"text": "Источник содержит факт."}], {
+        result = verifier.verify("Факт", [{"text": "Источник содержит проверяемый факт и дополнительные сведения о требованиях к эксплуатации оборудования в штатных условиях."}], {
             "num_ctx": 4096, "chat_model": "chat", "keep_alive": "5m",
         })
 
