@@ -24,7 +24,6 @@
       сохранение прерванных ответов, фоновая проверка ответа, поиск по проекту, переписанный интерфейс).
 """
 import shutil, os, re, json, math, time, queue, sqlite3, hashlib, zipfile, tempfile, subprocess, threading, webbrowser, logging, ipaddress, datetime
-import urllib.request, urllib.error
 import xml.etree.ElementTree as ET
 from array import array
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -76,7 +75,6 @@ _migrate_settings = SETTINGS.migrate
 _migrate_settings()
 
 # ───────────────────────── БД ─────────────────────────
-HAS_FTS5 = True
 
 from core.database import Database  # noqa: E402
 
@@ -100,95 +98,25 @@ def init_db():
     )
 
 # ───────────────────────── Ollama ─────────────────────────
-OP = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # в обход системного прокси
-class _Gate:
-    """Реентерабельный lock, который знает, удерживает ли его текущий поток (нужно, чтобы вложенные запросы
-    потока-владельца не ждали приоритетную очередь и не блокировали сами себя)."""
-    def __init__(self):
-        self._l = threading.RLock(); self._tl = threading.local()
-    def held(self):
-        return getattr(self._tl, "n", 0) > 0
-    def acquire(self, timeout=-1):
-        ok = self._l.acquire(timeout=timeout)
-        if ok: self._tl.n = getattr(self._tl, "n", 0) + 1
-        return ok
-    def release(self):
-        self._tl.n = getattr(self._tl, "n", 1) - 1
-        self._l.release()
+from core.ollama_client import OllamaClient, DEFAULT_LOCK_WAIT as LOCK_WAIT  # noqa: E402
 
-OLLAMA_LOCK = _Gate()  # единый шлюз для chat/embed; удерживается до закрытия ответа
-LOCK_WAIT = 900                  # сколько секунд ждать своей очереди к Ollama
-_INTERACTIVE = [0]               # сколько интерактивных запросов (чат) сейчас ждут очереди
-_INT_GUARD = threading.Lock()
-
-class _LockedResponse:
-    """HTTP-ответ, удерживающий общий lock Ollama до полного чтения/закрытия."""
-    def __init__(self, response, lock):
-        self._response = response
-        self._lock = lock
-        self._released = False
-    def __enter__(self):
-        return self
-    def __exit__(self, exc_type, exc, tb):
-        self.close()
-        return False
-    def __iter__(self):
-        return iter(self._response)
-    def read(self, *a, **kw):
-        return self._response.read(*a, **kw)
-    def close(self):
-        if not self._released:
-            self._released = True
-            try: self._response.close()
-            finally: self._lock.release()
-    def __getattr__(self, name):
-        return getattr(self._response, name)
+OLLAMA_CLIENT = OllamaClient(S)
+OLLAMA_LOCK = OLLAMA_CLIENT.lock
+_INTERACTIVE = OLLAMA_CLIENT.interactive_waiters
+_INT_GUARD = OLLAMA_CLIENT.interactive_guard
 
 def _acquire_ollama(background=False, wait=LOCK_WAIT):
-    """Захват шлюза Ollama с таймаутом. Фоновые задачи (индексация, проверка ответа) уступают очередь чату."""
-    if OLLAMA_LOCK.held():          # поток уже владеет шлюзом — вложенный запрос проходит сразу
-        OLLAMA_LOCK.acquire(); return
-    deadline = time.time() + wait
-    if background:
-        while _INTERACTIVE[0] > 0:
-            if time.time() > deadline:
-                raise RuntimeError("Ollama занята: превышено время ожидания очереди")
-            time.sleep(0.2)
-    else:
-        with _INT_GUARD: _INTERACTIVE[0] += 1
-    try:
-        if not OLLAMA_LOCK.acquire(timeout=max(0.0, deadline - time.time())):
-            raise RuntimeError("Ollama занята другим запросом: превышено время ожидания очереди")
-    finally:
-        if not background:
-            with _INT_GUARD: _INTERACTIVE[0] -= 1
+    return OLLAMA_CLIENT.acquire(background=background, wait=wait)
 
 def oll(path, body=None, t=900, lock=True, background=False, wait=LOCK_WAIT):
-    """Запрос к Ollama. lock=False — для лёгких служебных запросов (список моделей), которые не должны стоять в очереди."""
-    r = urllib.request.Request(S["ollama_url"].rstrip("/") + path, data=None if body is None else json.dumps(body).encode(),
-                               headers={"Content-Type": "application/json"})
-    if lock: _acquire_ollama(background, wait)
-    def rel():
-        if lock: OLLAMA_LOCK.release()
-    try:
-        resp = OP.open(r, timeout=t)
-    except urllib.error.HTTPError as e:
-        rel()
-        raise RuntimeError(f"Ollama {e.code}: {e.read().decode('utf-8', 'replace')[:300]}")
-    except urllib.error.URLError as e:
-        rel()
-        raise RuntimeError(f"Ollama недоступна: {e.reason}")
-    except BaseException:
-        rel()
-        raise
-    return _LockedResponse(resp, OLLAMA_LOCK) if lock else resp
+    return OLLAMA_CLIENT.request(
+        path, body=body, t=t, lock=lock, background=background, wait=wait
+    )
 
-def meta_get(key, default=""):
-    r = q("SELECT value FROM app_meta WHERE key=?", (key,))
-    return r[0]["value"] if r else default
-
-def meta_set(key, value):
-    q("INSERT OR REPLACE INTO app_meta(key,value) VALUES(?,?)", (key, str(value)), True)
+def embed(texts, model=None, keep_alive=None, background=False):
+    return OLLAMA_CLIENT.embed(
+        texts, model=model, keep_alive=keep_alive, background=background
+    )
 
 def default_project_id():
     r = q("SELECT id FROM projects WHERE name='По умолчанию' ORDER BY id LIMIT 1")
@@ -201,20 +129,6 @@ def active_project_id():
         if q("SELECT id FROM projects WHERE id=?", (pid,)): return pid
     except Exception: pass
     pid = default_project_id(); meta_set("active_project_id", pid); return pid
-
-def embed(texts, model=None, keep_alive=None, background=False):
-    model = model or S["embed_model"]; keep_alive = keep_alive or S["keep_alive"]
-    out = []; dim = None
-    for i in range(0, len(texts), 16):
-        with oll("/api/embed", {"model": model, "input": texts[i:i + 16], "keep_alive": keep_alive}, background=background) as r:
-            batch = json.loads(r.read()).get("embeddings", [])
-        if len(batch) != len(texts[i:i + 16]): raise RuntimeError("Ollama вернула неполный пакет эмбеддингов")
-        for v in batch:
-            if not isinstance(v, list) or not v: raise RuntimeError("Ollama вернула пустой embedding")
-            if dim is None: dim = len(v)
-            if len(v) != dim: raise RuntimeError("Несовместимая размерность embedding-векторов")
-        out += batch
-    return out
 
 def nrm(v):
     n = math.sqrt(sum(x * x for x in v)) or 1.0
