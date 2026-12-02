@@ -81,7 +81,7 @@ class Application:
                 try:
                     import time
                     started = time.time()
-                    count = len(engine.index()["ids"])
+                    count = len(runtime.knowledge_retriever.index()["ids"])
                     logging.info(
                         "Индекс эмбеддингов построен заранее: %s фрагментов за %.2f с",
                         count, time.time() - started,

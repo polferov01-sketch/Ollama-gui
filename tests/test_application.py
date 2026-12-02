@@ -56,6 +56,7 @@ class ApplicationTests(unittest.TestCase):
         runtime.initialize_database.return_value = True
         runtime.document_processor.jobs = engine.JOBS
         runtime.document_processor.worker = engine.worker
+        runtime.knowledge_retriever.index.return_value = {"ids": [1, 2]}
         engine.create_runtime_context.return_value = runtime
         engine.attach_mock(runtime, "runtime")
         engine.DEF = {"embed_model": "test-embed"}
@@ -92,6 +93,12 @@ class ApplicationTests(unittest.TestCase):
             timer_factory=timer_factory,
             browser_open=opened.append,
         ).run()
+        # Run the fake prewarm target explicitly: FakeThread records but does not
+        # execute background functions, so the dependency boundary is testable.
+        threads[1].target(*threads[1].args)
+        runtime = engine.create_runtime_context.return_value
+        runtime.knowledge_retriever.index.assert_called_once_with()
+        engine.index.assert_not_called()
 
         engine.prepare_runtime.assert_called_once_with()
         runtime = engine.create_runtime_context.return_value

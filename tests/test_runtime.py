@@ -32,6 +32,7 @@ class RuntimeContextTests(unittest.TestCase):
         self.assertIs(first.database, engine.DATABASE)
         self.assertIs(first.ollama_client, engine.OLLAMA_CLIENT)
         self.assertIs(first.knowledge_service, engine.KNOWLEDGE)
+        self.assertIs(first.knowledge_retriever, engine.RETRIEVER)
         self.assertIs(first.document_extractor, engine.EXTRACTOR)
         self.assertIs(first.document_processor, engine.PROCESSOR)
         self.assertIs(first.chat_context_builder, engine.CHAT_CONTEXT)

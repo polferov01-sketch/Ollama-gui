@@ -9,6 +9,7 @@ class RuntimeContext:
     database: object
     ollama_client: object
     knowledge_service: object
+    knowledge_retriever: object
     document_extractor: object
     document_processor: object
     chat_context_builder: object

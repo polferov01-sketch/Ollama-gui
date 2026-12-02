@@ -156,7 +156,7 @@ def nrm(v):
 RETRIEVER = SQLiteHybridRetriever(
     DATABASE,
     numpy_module=np,
-    has_fts5=lambda: HAS_FTS5,
+    has_fts5=lambda: DATABASE.has_fts5,
     terms=_terms,
     extract_anchors=_extract_anchors,
     anchor_is_strong=_anchor_is_strong,
@@ -225,7 +225,7 @@ def auto_title(raw, ext):
 
 MAX_CHUNK = 4000
 PROCESSOR = DocumentProcessor(settings=S, data_dir=DATA, database=DATABASE, query=q,
-    has_fts5=lambda: HAS_FTS5, extract=extract, auto_title=auto_title, embed=embed, nrm=nrm,
+    has_fts5=lambda: DATABASE.has_fts5, extract=extract, auto_title=auto_title, embed=embed, nrm=nrm,
     split_rich=split_rich, pages_from_fulltext=pages_from_fulltext, make_doc_summary=make_doc_summary,
     extract_identifiers=_extract_identifiers, bump=bump, cancelled=Cancelled,
     max_extracted_chars=MAX_EXTRACTED_CHARS, max_chunk=MAX_CHUNK)
@@ -401,7 +401,7 @@ def delete_documents(ids):
         c = DATABASE.connect(timeout=60); c.execute("PRAGMA foreign_keys=ON"); c.execute("PRAGMA busy_timeout=60000")
         try:
             exts = {r[0]: r[1] for r in c.execute(f"SELECT id,ext FROM documents WHERE id IN ({ph})", ids)}
-            if HAS_FTS5: c.execute(f"DELETE FROM chunks_fts WHERE doc_id IN ({ph})", ids)
+            if DATABASE.has_fts5: c.execute(f"DELETE FROM chunks_fts WHERE doc_id IN ({ph})", ids)
             c.execute(f"DELETE FROM documents WHERE id IN ({ph})", ids); c.commit()
         finally:
             c.close()
@@ -475,6 +475,7 @@ RUNTIME = RuntimeContext(
     database=DATABASE,
     ollama_client=OLLAMA_CLIENT,
     knowledge_service=KNOWLEDGE,
+    knowledge_retriever=RETRIEVER,
     document_extractor=EXTRACTOR,
     document_processor=PROCESSOR,
     chat_context_builder=CHAT_CONTEXT,
