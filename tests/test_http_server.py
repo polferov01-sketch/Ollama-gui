@@ -134,7 +134,8 @@ class HttpServerTests(unittest.TestCase):
 
         def invoke():
             barrier.wait()
-            wrapped(None, ("chat-17",), {})
+            match = re.match(r"(chat-\\d+)", "chat-17")
+            wrapped(None, match, {})
 
         threads = [threading.Thread(target=invoke) for _ in range(2)]
         for thread in threads:
