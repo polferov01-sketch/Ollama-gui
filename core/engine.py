@@ -78,187 +78,26 @@ _migrate_settings()
 # ───────────────────────── БД ─────────────────────────
 HAS_FTS5 = True
 
+from core.database import Database  # noqa: E402
+
+DATABASE = Database(DB, DATA, SCHEMA_VERSION)
+HAS_FTS5 = True
+
 def q(sql, a=(), w=False):
-    c = sqlite3.connect(DB, timeout=60); c.row_factory = sqlite3.Row; c.execute("PRAGMA foreign_keys=ON"); c.execute("PRAGMA busy_timeout=60000")
-    try:
-        cur = c.execute(sql, a); c.commit()
-        return cur.lastrowid if w else [dict(r) for r in cur.fetchall()]
-    finally: c.close()
+    return DATABASE.query(sql, a, w)
+
+def meta_get(key, default=""):
+    return DATABASE.meta_get(key, default)
+
+def meta_set(key, value):
+    return DATABASE.meta_set(key, value)
 
 def init_db():
     global HAS_FTS5
-    c = sqlite3.connect(DB, timeout=60)
-    c.execute("PRAGMA journal_mode=WAL"); c.execute("PRAGMA synchronous=NORMAL"); c.execute("PRAGMA busy_timeout=60000")
-    uv = c.execute("PRAGMA user_version").fetchone()[0]
-    c.executescript("""
-    CREATE TABLE IF NOT EXISTS projects(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, created REAL NOT NULL);
-    CREATE TABLE IF NOT EXISTS chats(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, scope TEXT, updated REAL, project_id INTEGER REFERENCES projects(id));
-    CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER REFERENCES chats(id) ON DELETE CASCADE,
-        role TEXT, content TEXT, thinking TEXT, sources TEXT, stats TEXT, created REAL);
-    CREATE TABLE IF NOT EXISTS documents(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, ext TEXT, size INTEGER, sha TEXT, status TEXT,
-        progress TEXT, error TEXT, pages INTEGER DEFAULT 0, ocr_pages INTEGER DEFAULT 0, chunks INTEGER DEFAULT 0, chars INTEGER DEFAULT 0,
-        fulltext TEXT, created REAL, project_id INTEGER REFERENCES projects(id));
-    CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id INTEGER REFERENCES documents(id) ON DELETE CASCADE,
-        page INTEGER, text TEXT, emb BLOB);
-    CREATE INDEX IF NOT EXISTS ix_chunks_doc ON chunks(doc_id);
-    CREATE TABLE IF NOT EXISTS chat_docs(chat_id INTEGER REFERENCES chats(id) ON DELETE CASCADE,
-        doc_id INTEGER REFERENCES documents(id) ON DELETE CASCADE, PRIMARY KEY(chat_id, doc_id));
-    CREATE TABLE IF NOT EXISTS app_meta(key TEXT PRIMARY KEY, value TEXT);
-    CREATE TABLE IF NOT EXISTS glossary_entries(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-        term TEXT NOT NULL,
-        normalized_term TEXT NOT NULL,
-        expansion TEXT NOT NULL,
-        notes TEXT DEFAULT '',
-        created REAL NOT NULL,
-        updated REAL NOT NULL,
-        UNIQUE(project_id, normalized_term)
-    );
-    CREATE INDEX IF NOT EXISTS ix_glossary_project ON glossary_entries(project_id, term COLLATE NOCASE);
-    CREATE TABLE IF NOT EXISTS manual_knowledge(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-        title TEXT NOT NULL,
-        text TEXT NOT NULL,
-        source_doc_id INTEGER REFERENCES documents(id) ON DELETE SET NULL,
-        source_page INTEGER,
-        source_chunk_id INTEGER,
-        created REAL NOT NULL,
-        updated REAL NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS ix_manual_knowledge_project ON manual_knowledge(project_id, updated DESC);
-    CREATE TABLE IF NOT EXISTS document_analysis_runs(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-        project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-        status TEXT NOT NULL DEFAULT 'queued',
-        progress INTEGER NOT NULL DEFAULT 0,
-        total INTEGER NOT NULL DEFAULT 0,
-        phase TEXT DEFAULT '',
-        error TEXT DEFAULT '',
-        result TEXT DEFAULT '',
-        model TEXT NOT NULL,
-        created REAL NOT NULL,
-        updated REAL NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS ix_analysis_doc ON document_analysis_runs(doc_id, created DESC);
-    CREATE TABLE IF NOT EXISTS document_analysis_sections(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        run_id INTEGER NOT NULL REFERENCES document_analysis_runs(id) ON DELETE CASCADE,
-        section_no INTEGER NOT NULL,
-        page_start INTEGER,
-        page_end INTEGER,
-        status TEXT NOT NULL DEFAULT 'queued',
-        summary TEXT DEFAULT '',
-        UNIQUE(run_id, section_no)
-    );
-    CREATE INDEX IF NOT EXISTS ix_analysis_sections_run ON document_analysis_sections(run_id, section_no);
-    CREATE TABLE IF NOT EXISTS identifier_index(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-        chunk_id INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
-        original TEXT NOT NULL,
-        normalized TEXT NOT NULL,
-        page INTEGER,
-        heading TEXT,
-        UNIQUE(chunk_id, normalized, original)
-    );
-    CREATE INDEX IF NOT EXISTS ix_identifier_normalized ON identifier_index(normalized);
-    CREATE INDEX IF NOT EXISTS ix_identifier_doc ON identifier_index(doc_id);
-    CREATE INDEX IF NOT EXISTS ix_identifier_chunk ON identifier_index(chunk_id);
-    """)
-    # Идемпотентная миграция: старые чаты и документы остаются на месте.
-    chat_cols = {r[1] for r in c.execute("PRAGMA table_info(chats)")}
-    if "project_id" not in chat_cols: c.execute("ALTER TABLE chats ADD COLUMN project_id INTEGER REFERENCES projects(id)")
-    doc_cols = {r[1] for r in c.execute("PRAGMA table_info(documents)")}
-    if "orig" not in doc_cols: c.execute("ALTER TABLE documents ADD COLUMN orig TEXT")
-    if "project_id" not in doc_cols: c.execute("ALTER TABLE documents ADD COLUMN project_id INTEGER REFERENCES projects(id)")
-    if "summary" not in doc_cols: c.execute("ALTER TABLE documents ADD COLUMN summary TEXT")
-    if "chunk_size" not in doc_cols: c.execute("ALTER TABLE documents ADD COLUMN chunk_size INTEGER")        # размер нарезки, с которой проиндексирован документ
-    if "chunk_overlap" not in doc_cols: c.execute("ALTER TABLE documents ADD COLUMN chunk_overlap INTEGER")
-    chunk_cols = {r[1] for r in c.execute("PRAGMA table_info(chunks)")}
-    if "heading" not in chunk_cols: c.execute("ALTER TABLE chunks ADD COLUMN heading TEXT")
-    if "rating" not in {r[1] for r in c.execute("PRAGMA table_info(messages)")}: c.execute("ALTER TABLE messages ADD COLUMN rating INTEGER")
-    c.execute("CREATE INDEX IF NOT EXISTS ix_chats_project ON chats(project_id, updated DESC)")
-    c.execute("CREATE INDEX IF NOT EXISTS ix_documents_project ON documents(project_id, status)")
-    c.execute("CREATE INDEX IF NOT EXISTS ix_documents_project_sha ON documents(project_id, sha)")
-    c.execute("INSERT OR IGNORE INTO projects(name,created) VALUES('По умолчанию',?)", (time.time(),))
-    default_id = c.execute("SELECT id FROM projects WHERE name='По умолчанию'").fetchone()[0]
-    c.execute("UPDATE chats SET project_id=? WHERE project_id IS NULL", (default_id,))
-    c.execute("UPDATE documents SET project_id=? WHERE project_id IS NULL", (default_id,))
-    c.execute("INSERT OR IGNORE INTO app_meta(key,value) VALUES('active_project_id',?)", (str(default_id),))
-    # Полнотекстовый индекс SQLite FTS5 с BM25 и автоматической миграцией существующих чанков.
-    try:
-        c.execute("CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(text, chunk_id UNINDEXED, doc_id UNINDEXED, tokenize='unicode61')")
-        HAS_FTS5 = True
-        fts_cnt = c.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()[0]
-        chk_cnt = c.execute("SELECT COUNT(*) FROM chunks c JOIN documents d ON d.id=c.doc_id WHERE d.status='ready'").fetchone()[0]
-        missing_fts = c.execute("SELECT 1 FROM chunks c JOIN documents d ON d.id=c.doc_id LEFT JOIN chunks_fts f ON f.rowid=c.id WHERE d.status='ready' AND f.rowid IS NULL LIMIT 1").fetchone()
-        orphan_fts = c.execute("SELECT 1 FROM chunks_fts f LEFT JOIN chunks c ON c.id=f.rowid LEFT JOIN documents d ON d.id=c.doc_id WHERE c.id IS NULL OR d.status!='ready' LIMIT 1").fetchone()
-        if fts_cnt != chk_cnt or missing_fts or orphan_fts:
-            logging.warning("Обнаружено расхождение FTS5 (fts=%s, ready_chunks=%s); перестраиваем индекс", fts_cnt, chk_cnt)
-            c.execute("DELETE FROM chunks_fts")
-            c.execute("INSERT INTO chunks_fts(rowid, text, chunk_id, doc_id) SELECT c.id, c.text, c.id, c.doc_id FROM chunks c JOIN documents d ON d.id=c.doc_id WHERE d.status='ready'")
-    except sqlite3.OperationalError:
-        HAS_FTS5 = False
-        logging.warning("SQLite FTS5 недоступен; используется резервный лексический поиск")
-    # Заполняем карточки (summary) для уже готовых документов, если они ещё не сформированы.
-    for row in c.execute("SELECT id, fulltext FROM documents WHERE status='ready' AND (summary IS NULL OR summary='') AND fulltext IS NOT NULL").fetchall():
-        sm = make_doc_summary([(None, row[1])])
-        if sm:
-            c.execute("UPDATE documents SET summary=? WHERE id=?", (sm, row[0]))
-    # Однократное заполнение identifier_index для уже существующих чанков.
-    # Эмбеддинги и текущие чанки не пересчитываются; переиндексация модели не требуется.
-    id_ver = c.execute("SELECT value FROM app_meta WHERE key='identifier_index_version'").fetchone()
-    if not id_ver or id_ver[0] != "1":
-        old_chunks = c.execute(
-            "SELECT c.id,c.doc_id,c.page,c.heading,c.text FROM chunks c "
-            "JOIN documents d ON d.id=c.doc_id WHERE d.status='ready'"
-        ).fetchall()
-        for cid, did, page_no, heading, chunk_text in old_chunks:
-            found_ids = _extract_identifiers(chunk_text or "")
-            if found_ids:
-                c.executemany(
-                    "INSERT OR IGNORE INTO identifier_index(doc_id,chunk_id,original,normalized,page,heading) VALUES(?,?,?,?,?,?)",
-                    [(did, cid, original, normalized, page_no, heading) for original, normalized in found_ids]
-                )
-        c.execute("INSERT OR REPLACE INTO app_meta(key,value) VALUES('identifier_index_version','1')")
-        logging.info("Identifier index initialized for %s existing chunks", len(old_chunks))
-    c.commit()
-    # Старые базы: считаем текущую модель моделью уже существующих векторов.
-    row = c.execute("SELECT value FROM app_meta WHERE key='embedding_model'").fetchone()
-    if not row:
-        c.execute("INSERT OR REPLACE INTO app_meta(key,value) VALUES('embedding_model',?)", (str(S.get("embed_model", DEF["embed_model"])),))
-    # v3: в messages.sources раньше хранились полные тексты чанков (и целые документы) — ужимаем до превью.
-    shrunk = 0
-    if uv < 3:
-        for mid, raw in c.execute("SELECT id, sources FROM messages WHERE sources IS NOT NULL AND length(sources) > 3000").fetchall():
-            try:
-                c.execute("UPDATE messages SET sources=? WHERE id=?", (json.dumps(compact_sources(json.loads(raw)), ensure_ascii=False), mid))
-                shrunk += 1
-            except Exception:
-                pass
-    # Однократный перенос старых .note в отдельный приоритетный слой. Исходные документы не удаляем.
-    migrated = c.execute("SELECT value FROM app_meta WHERE key='manual_knowledge_migrated_v1'").fetchone()
-    if not migrated:
-        legacy = c.execute("SELECT id,project_id,name,fulltext,created FROM documents WHERE ext='.note' AND fulltext IS NOT NULL AND trim(fulltext)!=''").fetchall()
-        for did, pid, name, fulltext, created in legacy:
-            title = (name or 'Ручная запись').removeprefix('Заметка: ').strip()[:160]
-            text = str(fulltext).strip()
-            if text.startswith(title): text = text[len(title):].lstrip('\r\n :')
-            if text:
-                c.execute("INSERT INTO manual_knowledge(project_id,title,text,source_doc_id,created,updated) VALUES(?,?,?,?,?,?)",
-                          (pid,title,text,did,created or time.time(),created or time.time()))
-        c.execute("INSERT OR REPLACE INTO app_meta(key,value) VALUES('manual_knowledge_migrated_v1','1')")
-    c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-    c.commit()
-    if shrunk >= 100:
-        try:
-            logging.info("Сжато sources у %s сообщений; выполняется VACUUM", shrunk); c.execute("VACUUM")
-        except Exception as e:
-            logging.warning("VACUUM не выполнен: %s", e)
-    c.close()
+    HAS_FTS5 = DATABASE.initialize(
+        _extract_identifiers, make_doc_summary, compact_sources,
+        S.get("embed_model", DEF["embed_model"]), DEF["embed_model"],
+    )
 
 # ───────────────────────── Ollama ─────────────────────────
 OP = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # в обход системного прокси
@@ -414,7 +253,7 @@ def _identifier_search(query_ids, allowed=None):
     exact_hits, prefix_hits = {}, {}
     if not query_ids:
         return exact_hits, prefix_hits
-    c = sqlite3.connect(DB, timeout=60)
+    c = DATABASE.connect(timeout=60)
     try:
         c.execute("PRAGMA busy_timeout=60000")
         for _original, normalized in query_ids:
@@ -444,7 +283,7 @@ def _fts_search(query_text, anchors, allowed=None, limit=250):
         return {}, {}
     if allowed is not None and not allowed:
         return {}, {}
-    c = sqlite3.connect(DB, timeout=60)
+    c = DATABASE.connect(timeout=60)
     try:
         c.execute("PRAGMA busy_timeout=60000")
         flt = ""
@@ -548,7 +387,7 @@ def _pack_index(ids, docs, m, buf=None):
             "id2pos": {cid: n for n, cid in enumerate(ids)}, "m": m if len(ids) else (None if np is not None else []), "buf": buf}
 
 def _index_full():
-    c = sqlite3.connect(DB, timeout=60)
+    c = DATABASE.connect(timeout=60)
     try:
         c.execute("PRAGMA busy_timeout=60000")
         total = c.execute("SELECT COUNT(*) FROM chunks c JOIN documents d ON d.id=c.doc_id WHERE d.status='ready'").fetchone()[0]
@@ -579,7 +418,7 @@ def _index_patch(old, dirty):
     dim = int(old_m.shape[1]) if have else None
     dirty_list = sorted(dirty)
     new_ids, new_docs, parts, skipped = [], [], [], 0
-    c = sqlite3.connect(DB, timeout=60)
+    c = DATABASE.connect(timeout=60)
     try:
         c.execute("PRAGMA busy_timeout=60000")
         for k in range(0, len(dirty_list), 400):   # лимит числа параметров SQLite
@@ -728,7 +567,7 @@ def search(qv, allowed, boost, k, min_score, query_text="", fallback_text="", _f
         q_terms = _terms(q_for_lex)
         if q_terms or anchors:
             wts, total_w, has_strong = _anchor_weights(anchors) if anchors else ({}, 0.0, False)
-            c = sqlite3.connect(DB, timeout=60)
+            c = DATABASE.connect(timeout=60)
             try:
                 for cid, did, txt in c.execute("SELECT c.id, c.doc_id, c.text FROM chunks c JOIN documents d ON d.id=c.doc_id WHERE d.status='ready'").fetchall():
                     if allowed is not None and did not in allowed:
@@ -1785,7 +1624,7 @@ def process(i):
     full = saved["fulltext"] if saved is not None else "\n\n".join((f"[стр. {p}]\n" if p else "") + t for p, t in pages)
     summary = make_doc_summary(pages)
     _check_cancel(i)
-    c = sqlite3.connect(DB, timeout=60); c.execute("PRAGMA foreign_keys=ON"); c.execute("PRAGMA busy_timeout=60000")
+    c = DATABASE.connect(timeout=60); c.execute("PRAGMA foreign_keys=ON"); c.execute("PRAGMA busy_timeout=60000")
     try:
         c.execute("DELETE FROM chunks WHERE doc_id=?", (i,))
         if HAS_FTS5:
@@ -2677,7 +2516,7 @@ def delete_documents(ids):
         for i in ids:
             locks.append(lock_document(i, 120)); got.append(i)
         ph = ",".join("?" * len(ids))
-        c = sqlite3.connect(DB, timeout=60); c.execute("PRAGMA foreign_keys=ON"); c.execute("PRAGMA busy_timeout=60000")
+        c = DATABASE.connect(timeout=60); c.execute("PRAGMA foreign_keys=ON"); c.execute("PRAGMA busy_timeout=60000")
         try:
             exts = {r[0]: r[1] for r in c.execute(f"SELECT id,ext FROM documents WHERE id IN ({ph})", ids)}
             if HAS_FTS5: c.execute(f"DELETE FROM chunks_fts WHERE doc_id IN ({ph})", ids)
@@ -3136,7 +2975,7 @@ def _(h, m, qs):
         if active_project_id() == pid: meta_set("active_project_id", default_id)
         bump(); return h.js({"ok": 1, "purged_docs": n})
     # Режим merge: удаляется только контейнер проекта; чаты и документы переезжают в «По умолчанию».
-    c = sqlite3.connect(DB, timeout=30); c.execute("PRAGMA foreign_keys=ON")
+    c = DATABASE.connect(timeout=30); c.execute("PRAGMA foreign_keys=ON")
     try:
         c.execute("BEGIN IMMEDIATE")
         # Справочник — часть базы знаний проекта: переносим записи вместе с документами.
@@ -3200,7 +3039,7 @@ def _(h, m, qs):
     ids = [int(x) for x in h.jbody().get("ids", [])]
     valid = {r["id"] for r in q("SELECT id FROM documents WHERE project_id=?", (pid,))}
     if any(x not in valid for x in ids): return h.js({"error": "Нельзя прикрепить документ из другого проекта"}, 400)
-    c = sqlite3.connect(DB, timeout=60); c.execute("PRAGMA busy_timeout=60000")
+    c = DATABASE.connect(timeout=60); c.execute("PRAGMA busy_timeout=60000")
     try:
         c.execute("DELETE FROM chat_docs WHERE chat_id=?", (i,))
         c.executemany("INSERT OR IGNORE INTO chat_docs VALUES(?,?)", [(i, d) for d in ids]); c.commit()
@@ -3607,7 +3446,7 @@ def _(h, m, qs):
     # клиент не получает HTTP 200 и не начинает читать пустой NDJSON-поток.
     c = None
     try:
-        c = sqlite3.connect(DB, timeout=60)
+        c = DATABASE.connect(timeout=60)
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA foreign_keys=ON")
         c.execute("PRAGMA busy_timeout=60000")
@@ -3770,38 +3609,7 @@ def acquire_single_instance():
     return True
 
 def _backup_db():
-    """Резервная копия БД: перед миграцией схемы и не чаще раза в 12 часов (хранятся 7 обычных + 3 предмиграционных).
-    Раньше копия делалась при КАЖДОМ запуске и хранились 3 последние — после трёх перезапусков хороших копий не оставалось."""
-    if not (os.path.exists(DB) and os.path.getsize(DB) > 0): return
-    try:
-        _c = sqlite3.connect(DB); uv = _c.execute("PRAGMA user_version").fetchone()[0]; _c.close()
-    except Exception:
-        uv = 0
-    migrating = uv < SCHEMA_VERSION
-    regular = sorted(f for f in os.listdir(DATA) if re.fullmatch(r"app_backup_\d{8}_\d{6}\.db", f))
-    last_age = (time.time() - os.path.getmtime(os.path.join(DATA, regular[-1]))) if regular else float("inf")
-    if not migrating and last_age < 12 * 3600: return
-    name = (f"app_premigrate_v{uv}_" if migrating else "app_backup_") + time.strftime("%Y%m%d_%H%M%S") + ".db"
-    size = os.path.getsize(DB)
-    try:
-        free = shutil.disk_usage(DATA).free
-        if free < size * 1.2 + 50 * 1024 * 1024:
-            raise OSError(f"недостаточно места на диске: свободно {free // 2**20} МБ, нужно около {int(size * 1.2) // 2**20} МБ")
-        src = sqlite3.connect(DB); dst = sqlite3.connect(os.path.join(DATA, name))
-        try:
-            with dst: src.backup(dst)
-        finally:
-            dst.close(); src.close()
-    except Exception as e:
-        logging.exception("Не удалось создать резервную копию БД")
-        if migrating:   # миграцию без копии не начинаем
-            raise SystemExit(f"Запуск отменён: не удалось создать резервную копию перед миграцией базы ({e}).")
-        print("Предупреждение: резервная копия БД не создана:", e)   # обычный запуск не блокируем
-        return
-    for pattern, keep in ((r"app_backup_\d{8}_\d{6}\.db", 7), (r"app_premigrate_v\d+_\d{8}_\d{6}\.db", 3)):
-        for old in sorted(f for f in os.listdir(DATA) if re.fullmatch(pattern, f))[:-keep]:
-            try: os.remove(os.path.join(DATA, old))
-            except OSError: pass
+    return DATABASE.backup()
 
 def make_server():
     """Порт из QWEN_PORT или PORT; если занят — пробуем следующие 10."""
