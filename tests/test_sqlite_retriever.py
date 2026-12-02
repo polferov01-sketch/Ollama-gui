@@ -54,11 +54,11 @@ class SQLiteHybridRetrieverTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
-    def make_retriever(self, numpy_module):
+    def make_retriever(self, numpy_module, has_fts5=False):
         return SQLiteHybridRetriever(
             self.database,
             numpy_module=numpy_module,
-            has_fts5=lambda: False,
+            has_fts5=lambda: has_fts5,
             terms=_terms,
             extract_anchors=_extract_anchors,
             anchor_is_strong=_anchor_is_strong,
@@ -67,7 +67,7 @@ class SQLiteHybridRetrieverTests(unittest.TestCase):
             query_identifiers=_query_identifiers,
         )
 
-    def add_document(self, document_id, chunk_id, vector):
+    def add_document(self, document_id, chunk_id, vector, text=""):
         connection = self.database.connect()
         try:
             connection.execute(
@@ -75,8 +75,8 @@ class SQLiteHybridRetrieverTests(unittest.TestCase):
                 (document_id,),
             )
             connection.execute(
-                "INSERT INTO chunks(id, doc_id, text, emb) VALUES(?, ?, '', ?)",
-                (chunk_id, document_id, struct.pack("<2f", *vector)),
+                "INSERT INTO chunks(id, doc_id, text, emb) VALUES(?, ?, ?, ?)",
+                (chunk_id, document_id, text, struct.pack("<2f", *vector)),
             )
             connection.commit()
         finally:
@@ -145,6 +145,61 @@ class SQLiteHybridRetrieverTests(unittest.TestCase):
             self.assertNotIn(1, self.retriever._dirty_docs)
         finally:
             self.database.connect = original_connect
+
+
+    def test_identifier_lookup_distinguishes_exact_and_prefix_matches(self):
+        self.add_document(1, 11, (1.0, 0.0))
+        self.add_document(2, 22, (0.0, 1.0))
+        connection = self.database.connect()
+        try:
+            connection.executemany(
+                "INSERT INTO identifier_index(chunk_id, doc_id, normalized) VALUES(?, ?, ?)",
+                [(11, 1, "kps04"), (22, 2, "kps040")],
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        exact, prefix = self.retriever._identifier_search(
+            [("КПС-04", "kps04")],
+            allowed={1, 2},
+        )
+
+        self.assertEqual(exact, {11: 1})
+        self.assertEqual(prefix, {22: 1})
+
+    def test_fts5_search_obeys_allowed_document_filter(self):
+        self.add_document(1, 11, (0.0, 1.0), "bearing temperature")
+        self.add_document(2, 22, (0.0, 1.0), "bearing noise")
+        connection = self.database.connect()
+        try:
+            try:
+                connection.execute(
+                    "CREATE VIRTUAL TABLE chunks_fts USING "
+                    "fts5(text, chunk_id UNINDEXED, doc_id UNINDEXED, tokenize='unicode61')"
+                )
+            except sqlite3.OperationalError as error:
+                self.skipTest(f"SQLite FTS5 is not available: {error}")
+            connection.executemany(
+                "INSERT INTO chunks_fts(rowid, text, chunk_id, doc_id) VALUES(?, ?, ?, ?)",
+                [(11, "bearing temperature", 11, 1), (22, "bearing noise", 22, 2)],
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        retriever = self.make_retriever(numpy_module=None, has_fts5=True)
+        hits = retriever.search(
+            [1.0, 0.0],
+            {1},
+            {},
+            5,
+            0.5,
+            query_text="bearing",
+        )
+
+        self.assertEqual([hit[1] for hit in hits], [11])
+        self.assertGreater(hits[0][2], 0.0)
 
     @unittest.skipIf(np is None, "NumPy is not installed")
     def test_incremental_patch_replaces_only_dirty_document_rows(self):
