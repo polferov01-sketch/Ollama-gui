@@ -468,9 +468,6 @@ def start_document_analysis(doc_id, project_id):
 
 from core.http_routes import register_static_routes  # noqa: E402
 
-register_static_routes(ROUTES, load_html=load_html, web_root=os.path.join(BASE, "web"))
-
-
 @route("GET", "/api/settings")
 def _(h, m, qs): h.js({"s": S, "def": DEF})
 
@@ -1300,6 +1297,10 @@ def load_html():
             with open(template_path, encoding="utf-8") as template_file:
                 HTML = template_file.read()
     return HTML
+
+
+register_static_routes(ROUTES, load_html=load_html, web_root=os.path.join(BASE, "web"))
+
 
 _LOCK_FH = None
 
