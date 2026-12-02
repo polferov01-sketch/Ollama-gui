@@ -192,8 +192,9 @@ class DatabaseTests(unittest.TestCase):
         with open(self.db_path, "wb") as stream:
             stream.write(b"this is not a SQLite database")
 
-        with self.assertRaises(SystemExit):
-            self.database.backup()
+        with self.assertLogs(level="ERROR"):
+            with self.assertRaises(SystemExit):
+                self.database.backup()
 
         artifacts = os.listdir(self.temp_dir.name)
         self.assertFalse(any(name.endswith(".db.tmp") for name in artifacts))

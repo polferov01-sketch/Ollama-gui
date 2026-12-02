@@ -276,7 +276,7 @@ class Database:
             return None
 
         try:
-            source = self.connect(timeout=60)
+            source = self.connect(timeout=5)
             try:
                 user_version = source.execute("PRAGMA user_version").fetchone()[0]
             finally:
@@ -313,10 +313,10 @@ class Database:
                     f"нужно около {int(size * 1.2) // 2**20} МБ"
                 )
 
-            source = self.connect(timeout=60)
+            source = self.connect(timeout=5)
             destination = None
             try:
-                destination = sqlite3.connect(temporary_path, timeout=60)
+                destination = sqlite3.connect(temporary_path, timeout=5)
                 source.backup(destination)
                 integrity_rows = [
                     row[0] for row in destination.execute("PRAGMA integrity_check")
