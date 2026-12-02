@@ -46,3 +46,19 @@ def register_static_routes(registry, *, load_html, web_root):
         handler.wfile.write(body)
 
     return index, favicon, static_asset
+
+
+
+def register_settings_routes(registry, *, service):
+    """Регистрирует совместимые GET/PUT API настроек через SettingsUpdateService."""
+
+    @registry.route("GET", "/api/settings")
+    def get_settings(handler, _match, _query):
+        handler.js(service.get_payload())
+
+    @registry.route("PUT", "/api/settings")
+    def update_settings(handler, _match, _query):
+        payload, status = service.update(handler.jbody())
+        handler.js(payload, status)
+
+    return get_settings, update_settings

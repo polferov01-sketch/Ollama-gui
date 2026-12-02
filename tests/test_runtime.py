@@ -28,6 +28,7 @@ class RuntimeContextTests(unittest.TestCase):
 
         self.assertIs(first, second)
         self.assertIs(first.settings_store, engine.SETTINGS)
+        self.assertIs(first.settings_update_service, engine.SETTINGS_UPDATE_SERVICE)
         self.assertIs(first.settings, engine.S)
         self.assertIs(first.database, engine.DATABASE)
         self.assertIs(first.ollama_client, engine.OLLAMA_CLIENT)

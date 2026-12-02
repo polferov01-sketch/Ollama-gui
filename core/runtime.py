@@ -5,6 +5,7 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class RuntimeContext:
     settings_store: object
+    settings_update_service: object
     settings: dict
     database: object
     ollama_client: object

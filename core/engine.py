@@ -433,11 +433,27 @@ ANALYZER = DocumentAnalyzer(
 ANALYSIS_LOCK = ANALYZER.lock
 ANALYSIS_ACTIVE = ANALYZER.active
 
+from core.settings_service import SettingsUpdateService  # noqa: E402
+
+SETTINGS_UPDATE_SERVICE = SettingsUpdateService(
+    settings=S,
+    defaults=DEF,
+    query=q,
+    jobs=JOBS,
+    bump=bump,
+    meta_set=meta_set,
+    state_lock=_STATE_LOCK,
+    save=save_settings,
+    find_finecmd=abbyy.find_finecmd,
+    ollama_url_validator=_ollama_url_ok,
+)
+
 from core.runtime import RuntimeContext  # noqa: E402
 
 # Единый контекст ссылается на уже созданные объекты движка.
 RUNTIME = RuntimeContext(
     settings_store=SETTINGS,
+    settings_update_service=SETTINGS_UPDATE_SERVICE,
     settings=S,
     database=DATABASE,
     ollama_client=OLLAMA_CLIENT,
@@ -466,69 +482,9 @@ def start_document_analysis(doc_id, project_id):
     return ANALYZER.start(doc_id, project_id)
 
 
-from core.http_routes import register_static_routes  # noqa: E402
+from core.http_routes import register_settings_routes, register_static_routes  # noqa: E402
 
-@route("GET", "/api/settings")
-def _(h, m, qs): h.js({"s": S, "def": DEF})
-
-@route("PUT", "/api/settings")
-def _(h, m, qs):
-    incoming = h.jbody()
-    vals = {k: v for k, v in incoming.items() if k in DEF and k != "settings_version"}
-    floats = ("temperature", "top_p", "min_p", "repeat_penalty", "rag_min_score")
-    numeric = {"temperature": (0, 2), "top_p": (0, 1), "top_k": (1, 1000), "min_p": (0, 1),
-               "repeat_penalty": (0.1, 3), "num_ctx": (2048, 131072), "num_predict": (-1, 131072),
-               "seed": (-1, 2147483647), "rag_top_k": (1, 100), "rag_min_score": (-1, 1),
-               "chunk_size": (200, 4000), "chunk_overlap": (0, 2000), "history_msgs": (0, 100), "ocr_dpi": (100, 600), "ocr_workers": (1, 16),
-               "max_upload_mb": (1, 4096), "max_pdf_pages": (0, 1000000), "rag_neighbors": (0, 3), "max_docx_ocr_images": (0, 500),
-               "abbyy_timeout": (60, 86400)}
-    try:
-        for k, (lo, hi) in numeric.items():
-            if k in vals:
-                if isinstance(vals[k], bool): raise ValueError(f"{k}: ожидается число")
-                try: v = float(vals[k]) if k in floats else int(vals[k])
-                except (TypeError, ValueError): raise ValueError(f"{k}: ожидается число")
-                if v != v or not lo <= v <= hi: raise ValueError(f"{k}: допустимый диапазон {lo}–{hi}")
-                vals[k] = v
-        if "chunk_overlap" in vals and vals["chunk_overlap"] > int(vals.get("chunk_size", S["chunk_size"])) // 2:
-            raise ValueError("chunk_overlap не должен превышать половину chunk_size")
-        for k in ("think", "auto_rename", "full_doc", "rag_fill", "ocr_preprocess", "pdf_tables", "replace_versions", "rewrite_followups", "rag_spread", "verify_answers", "skip_hidden_sheets", "abbyy_fallback", "abbyy_embedded_images", "reranker_enabled"):
-            if k in vals and not isinstance(vals[k], bool): raise ValueError(f"{k}: ожидается логическое значение")
-        for k in ("chat_model", "embed_model", "ollama_url", "keep_alive", "system_prompt", "ocr_lang", "tesseract_cmd", "tessdata_dir", "verify_model", "ocr_mode", "ocr_engine", "abbyy_cmd", "abbyy_lang", "abbyy_pdf_scope", "reranker_model", "reranker_device"):
-            if k in vals:
-                if not isinstance(vals[k], str): raise ValueError(f"{k}: ожидается строка")
-                vals[k] = vals[k].strip()
-        for k in ("chat_model", "embed_model", "ollama_url", "tesseract_cmd"):
-            if k in vals and not vals[k]: raise ValueError(f"{k}: значение не может быть пустым")
-        if "ocr_mode" in vals and vals["ocr_mode"] not in ("auto", "force", "never"): raise ValueError("ocr_mode: auto, force или never")
-        if "ocr_engine" in vals and vals["ocr_engine"] not in ("tesseract", "abbyy"): raise ValueError("ocr_engine: tesseract или abbyy")
-        if "abbyy_pdf_scope" in vals and vals["abbyy_pdf_scope"] not in ("scans", "mixed", "all"): raise ValueError("abbyy_pdf_scope: scans, mixed или all")
-        if "reranker_device" in vals and vals["reranker_device"] not in ("auto", "cuda", "cpu"): raise ValueError("reranker_device: auto, cuda или cpu")
-        if "reranker_model" in vals and not vals["reranker_model"]: raise ValueError("reranker_model: значение не может быть пустым")
-        if vals.get("ocr_engine", S["ocr_engine"]) == "abbyy" and not abbyy.find_finecmd(vals.get("abbyy_cmd", S["abbyy_cmd"])):
-            raise ValueError("ABBYY FineCmd.exe не найден. Укажите полный путь в поле «Путь к FineCmd.exe» "
-                             "(например, C:\\Program Files (x86)\\ABBYY FineReader 15\\FineCmd.exe) или выберите движок tesseract.")
-        if "ollama_url" in vals and not _ollama_url_ok(vals["ollama_url"]):
-            raise ValueError("Для автономного режима адрес Ollama должен быть локальным: localhost, адрес частной сети (192.168.x.x, 10.x.x.x, 172.16–31.x.x), host.docker.internal или имя хоста без домена")
-    except ValueError as e: return h.js({"error": str(e)}, 400)
-    old_embed = S["embed_model"]
-    new_embed = vals.get("embed_model", old_embed)
-    if new_embed != old_embed:
-        with _STATE_LOCK:
-            active = q("SELECT COUNT(*) n FROM documents WHERE status IN ('queued','processing')")[0]["n"]
-            if active: return h.js({"error": "Дождитесь завершения текущей обработки документов перед сменой embedding-модели."}, 409)
-            count = q("SELECT COUNT(*) n FROM documents")[0]["n"]
-            if count and not incoming.get("reindex"):
-                return h.js({"error": "Смена embedding-модели требует полной переиндексации. Подтвердите действие повторным сохранением с параметром reindex=true."}, 409)
-            if count:
-                S.update(vals)
-                q("UPDATE documents SET status='queued',progress='Ожидание переиндексации',error=NULL")
-                for d in q("SELECT id FROM documents WHERE status='queued'"): JOBS.put(d["id"])
-                bump()
-            meta_set("embedding_model", new_embed)
-    S.update(vals)
-    save_settings()
-    h.js(S)
+register_settings_routes(ROUTES, service=SETTINGS_UPDATE_SERVICE)
 
 @route("POST", "/api/reranker/test")
 def _(h, m, qs):
