@@ -2,7 +2,7 @@
 import json
 import unittest
 
-from core.answer_verification import AnswerVerifier
+from core.answer_verification import AnswerVerifier, AnswerVerificationManager
 
 
 class _Response:
@@ -116,3 +116,95 @@ class AnswerVerifierTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class AnswerVerificationManagerTests(unittest.TestCase):
+    def test_start_persists_result_and_wait_joins_background_thread(self):
+        import threading
+
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        class BlockingVerifier:
+            def verify(self, answer, sources, settings):
+                entered.set()
+                self.payload = (answer, sources, settings)
+                if not release.wait(2):
+                    raise TimeoutError("test verifier was not released")
+                return {"status": "supported", "claims": []}
+
+        def query(sql, args=(), write=False):
+            calls.append((sql, args, write))
+            if sql.startswith("SELECT"):
+                return [{"stats": json.dumps({"verifying": True, "other": 1})}]
+            return 1
+
+        logger = type("Logger", (), {
+            "exception": staticmethod(lambda *_args: None)
+        })()
+        manager = AnswerVerificationManager(BlockingVerifier(), query=query, logger=logger)
+        thread = manager.start(71, "answer", [{"text": "source"}], {"chat_model": "local"})
+        self.assertTrue(entered.wait(2))
+        self.assertTrue(manager.is_active(71))
+        self.assertIs(manager.threads[71], thread)
+
+        release.set()
+        manager.wait_for_idle()
+
+        self.assertFalse(manager.is_active(71))
+        self.assertNotIn(71, manager.threads)
+        self.assertEqual(calls[0][1], (71,))
+        self.assertTrue(calls[1][2])
+        saved = json.loads(calls[1][1][0])
+        self.assertEqual(saved, {
+            "other": 1,
+            "verification": {"status": "supported", "claims": []},
+        })
+
+    def test_duplicate_active_message_is_rejected(self):
+        import threading
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        class BlockingVerifier:
+            def verify(self, *_args):
+                entered.set()
+                release.wait(2)
+                return {"status": "partial", "claims": []}
+
+        logger = type("Logger", (), {
+            "exception": staticmethod(lambda *_args: None)
+        })()
+        manager = AnswerVerificationManager(BlockingVerifier(), query=lambda *_args: [], logger=logger)
+        manager.start(72, "answer", [], {})
+        self.assertTrue(entered.wait(2))
+        with self.assertRaises(RuntimeError):
+            manager.start(72, "duplicate", [], {})
+        release.set()
+        manager.wait_for_idle()
+
+    def test_thread_start_failure_cleans_registry(self):
+        class FailingThread:
+            def __init__(self, **_kwargs):
+                pass
+            def start(self):
+                raise RuntimeError("thread start failed")
+            def join(self):
+                pass
+
+        logger = type("Logger", (), {
+            "exception": staticmethod(lambda *_args: None)
+        })()
+        manager = AnswerVerificationManager(
+            type("Verifier", (), {"verify": lambda *_args: {}})(),
+            query=lambda *_args: [],
+            logger=logger,
+            thread_factory=FailingThread,
+        )
+        with self.assertRaisesRegex(RuntimeError, "thread start failed"):
+            manager.start(73, "answer", [], {})
+        self.assertFalse(manager.is_active(73))
+        self.assertNotIn(73, manager.threads)

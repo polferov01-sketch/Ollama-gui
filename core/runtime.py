@@ -14,6 +14,7 @@ class RuntimeContext:
     document_processor: object
     chat_context_builder: object
     answer_verifier: object
+    answer_verification_manager: object
     document_analyzer: object
 
     def initialize_database(

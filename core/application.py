@@ -127,9 +127,7 @@ class Application:
                 if worker_thread is not None:
                     worker_thread.join()
                 runtime.document_analyzer.wait_for_idle()
-                wait_for_verifications = getattr(engine, "wait_for_verifications", None)
-                if callable(wait_for_verifications):
-                    wait_for_verifications()
+                runtime.answer_verification_manager.wait_for_idle()
                 if prewarm_thread is not None:
                     prewarm_thread.join()
 

@@ -1,6 +1,7 @@
 """Проверка ответов по первоисточникам без зависимости от глобального engine.py."""
 import json
 import re
+import threading
 
 
 def _cited_numbers(text):
@@ -175,3 +176,105 @@ class AnswerVerifier:
         except Exception as e:
             self.logger.exception("Проверка ответа по источникам не выполнена")
             return {"status": "error", "summary": f"Не удалось проверить подтверждаемость: {str(e)[:250]}", "claims": []}
+
+
+
+class AnswerVerificationManager:
+    """Управляет фоновыми проверками и записью результатов в сообщения.
+
+    Менеджер владеет реестром потоков, чтобы Application мог дождаться
+    завершения всех проверок до освобождения блокировки базы данных.
+    Схема БД и формат messages.stats не меняются.
+    """
+
+    def __init__(self, verifier, *, query, logger, thread_factory=None):
+        if not callable(getattr(verifier, "verify", None)):
+            raise TypeError("verifier должен предоставлять метод verify")
+        if not callable(query):
+            raise TypeError("query должен быть вызываемым объектом")
+        if not callable(getattr(logger, "exception", None)):
+            raise TypeError("logger должен предоставлять метод exception")
+        self.verifier = verifier
+        self.query = query
+        self.logger = logger
+        self.thread_factory = thread_factory or threading.Thread
+        self.active = set()
+        self.threads = {}
+        self.lock = threading.Lock()
+
+    def is_active(self, message_id):
+        with self.lock:
+            return int(message_id) in self.active
+
+    def _forget(self, message_id, thread=None):
+        message_id = int(message_id)
+        with self.lock:
+            current = self.threads.get(message_id)
+            if thread is None or current is thread:
+                self.threads.pop(message_id, None)
+                self.active.discard(message_id)
+
+    def _run(self, message_id, answer, sources, settings):
+        message_id = int(message_id)
+        try:
+            try:
+                result = self.verifier.verify(answer, sources, settings)
+            except Exception as exc:
+                self.logger.exception("Сбой фоновой проверки ответа")
+                result = {
+                    "status": "error",
+                    "summary": f"Не удалось проверить подтверждаемость: {str(exc)[:250]}",
+                    "claims": [],
+                }
+            rows = self.query("SELECT stats FROM messages WHERE id=?", (message_id,))
+            if rows:
+                try:
+                    stats = json.loads(rows[0]["stats"] or "{}")
+                except Exception:
+                    stats = {}
+                stats.pop("verifying", None)
+                stats["verification"] = result
+                self.query(
+                    "UPDATE messages SET stats=? WHERE id=?",
+                    (json.dumps(stats, ensure_ascii=False), message_id),
+                    True,
+                )
+        except Exception:
+            self.logger.exception(
+                "Не удалось сохранить результат фоновой проверки сообщения %s",
+                message_id,
+            )
+        finally:
+            self._forget(message_id, threading.current_thread())
+
+    def start(self, message_id, answer, sources, settings):
+        """Регистрирует и запускает проверку; при ошибке старта снимает регистрацию."""
+        message_id = int(message_id)
+        thread = self.thread_factory(
+            target=self._run,
+            args=(message_id, answer, sources, settings),
+            daemon=True,
+            name=f"answer-verification-{message_id}",
+        )
+        with self.lock:
+            if message_id in self.active:
+                raise RuntimeError(f"Проверка сообщения {message_id} уже выполняется")
+            self.active.add(message_id)
+            self.threads[message_id] = thread
+        try:
+            thread.start()
+        except BaseException:
+            self._forget(message_id, thread)
+            raise
+        return thread
+
+    def wait_for_idle(self):
+        """Ожидает завершения всех потоков, не освобождая реестр преждевременно."""
+        while True:
+            with self.lock:
+                pending = list(self.threads.items())
+            if not pending:
+                return
+            for message_id, thread in pending:
+                thread.join()
+                self._forget(message_id, thread)

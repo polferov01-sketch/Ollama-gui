@@ -37,6 +37,7 @@ class RuntimeContextTests(unittest.TestCase):
         self.assertIs(first.document_processor, engine.PROCESSOR)
         self.assertIs(first.chat_context_builder, engine.CHAT_CONTEXT)
         self.assertIs(first.answer_verifier, engine.ANSWER_VERIFIER)
+        self.assertIs(first.answer_verification_manager, engine.ANSWER_VERIFICATION)
         self.assertIs(first.document_analyzer, engine.ANALYZER)
 
         self.assertIs(first.document_processor.settings, first.settings)

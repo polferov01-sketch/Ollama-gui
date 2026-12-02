@@ -70,6 +70,7 @@ class ApplicationTests(unittest.TestCase):
         engine.make_server.return_value = (FakeServer(), 8765)
         engine.release_single_instance = Mock()
         engine.wait_for_verifications = Mock()
+        runtime.answer_verification_manager.wait_for_idle = Mock()
         runtime.document_analyzer.wait_for_idle = Mock()
         return engine
 
@@ -146,7 +147,8 @@ class ApplicationTests(unittest.TestCase):
         self.assertFalse(engine.make_server.return_value[0].daemon_threads)
         self.assertTrue(engine.make_server.return_value[0].block_on_close)
         runtime.document_analyzer.wait_for_idle.assert_called_once_with()
-        engine.wait_for_verifications.assert_called_once_with()
+        runtime.answer_verification_manager.wait_for_idle.assert_called_once_with()
+        engine.wait_for_verifications.assert_not_called()
         self.assertEqual(len(timers), 1)
         self.assertTrue(timers[0].cancelled)
         engine.release_single_instance.assert_called_once_with()
@@ -160,6 +162,7 @@ class ApplicationTests(unittest.TestCase):
         runtime.database.backup.assert_not_called()
         runtime.initialize_database.assert_not_called()
         runtime.document_analyzer.wait_for_idle.assert_not_called()
+        runtime.answer_verification_manager.wait_for_idle.assert_not_called()
         engine.wait_for_verifications.assert_not_called()
         engine.release_single_instance.assert_not_called()
 

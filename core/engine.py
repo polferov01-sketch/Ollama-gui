@@ -317,26 +317,7 @@ def compact_sources(src, limit=600):
 # ───────────────────────── Устойчивый разбор JSON модели ─────────────────────────
 
 # ───────────────────────── Проверка ответа по первоисточникам ─────────────────────────
-VERIFY_ACTIVE = set()   # id сообщений, проверка которых идёт прямо сейчас
-_VERIFY_THREADS = {}
-_VERIFY_THREADS_LOCK = threading.Lock()
-
-
-def wait_for_verifications():
-    """Дожидается завершения фоновых проверок ответов перед закрытием БД."""
-    while True:
-        with _VERIFY_THREADS_LOCK:
-            pending = list(_VERIFY_THREADS.items())
-        if not pending:
-            return
-        for mid, thread in pending:
-            thread.join()
-            with _VERIFY_THREADS_LOCK:
-                if _VERIFY_THREADS.get(mid) is thread:
-                    _VERIFY_THREADS.pop(mid, None)
-
-
-from core.answer_verification import AnswerVerifier  # noqa: E402
+from core.answer_verification import AnswerVerifier, AnswerVerificationManager  # noqa: E402
 
 ANSWER_VERIFIER = AnswerVerifier(
     oll=oll,
@@ -345,6 +326,17 @@ ANSWER_VERIFIER = AnswerVerifier(
     json_object_from_text=_json_object_from_text,
     logger=logging,
 )
+ANSWER_VERIFICATION = AnswerVerificationManager(ANSWER_VERIFIER, query=q, logger=logging)
+
+# Legacy aliases retained for callers which inspected the former registry directly.
+VERIFY_ACTIVE = ANSWER_VERIFICATION.active
+_VERIFY_THREADS = ANSWER_VERIFICATION.threads
+_VERIFY_THREADS_LOCK = ANSWER_VERIFICATION.lock
+
+
+def wait_for_verifications():
+    """Совместимый интерфейс ожидания фоновых проверок."""
+    return ANSWER_VERIFICATION.wait_for_idle()
 
 
 def verify_answer(answer, sources, settings):
@@ -353,29 +345,14 @@ def verify_answer(answer, sources, settings):
 
 
 def _verify_job(mid, answer, src, settings):
-    """Фоновая проверка ответа: результат дописывается в stats сообщения; интерфейс опрашивает GET /api/messages/{id}."""
-    try:
-        try:
-            ver = verify_answer(answer, src, settings)
-        except Exception as e:
-            logging.exception("Сбой фоновой проверки ответа")
-            ver = {"status": "error", "summary": f"Не удалось проверить подтверждаемость: {str(e)[:250]}", "claims": []}
-        row = q("SELECT stats FROM messages WHERE id=?", (mid,))
-        if row:
-            try: st = json.loads(row[0]["stats"] or "{}")
-            except Exception: st = {}
-            st.pop("verifying", None); st["verification"] = ver
-            q("UPDATE messages SET stats=? WHERE id=?", (json.dumps(st, ensure_ascii=False), mid))
-    finally:
-        VERIFY_ACTIVE.discard(mid)
-        with _VERIFY_THREADS_LOCK:
-            _VERIFY_THREADS.pop(mid, None)
+    """Совместимый адаптер старой точки входа фоновой проверки."""
+    return ANSWER_VERIFICATION._run(mid, answer, src, settings)
 
 def fix_stats(mid, raw):
     """Разбирает stats сообщения; «висящая» проверка (приложение перезапускали) помечается как прерванная."""
     try: st = json.loads(raw) if raw else {}
     except Exception: st = {}
-    if st.get("verifying") and mid not in VERIFY_ACTIVE:
+    if st.get("verifying") and not ANSWER_VERIFICATION.is_active(mid):
         st.pop("verifying", None)
         st["verification"] = {"status": "not_checked", "summary": "Проверка была прервана (перезапуск приложения).", "claims": []}
     return st
@@ -480,6 +457,7 @@ RUNTIME = RuntimeContext(
     document_processor=PROCESSOR,
     chat_context_builder=CHAT_CONTEXT,
     answer_verifier=ANSWER_VERIFIER,
+    answer_verification_manager=ANSWER_VERIFICATION,
     document_analyzer=ANALYZER,
 )
 
@@ -1313,19 +1291,9 @@ def _(h, m, qs):
                 (cid, "assistant", content, think, json.dumps(compact_sources(src), ensure_ascii=False), json.dumps(stats, ensure_ascii=False), time.time()), True)
         if verify_async:
             # Проверка идёт в фоне: ответ и «Готово» отправляются сразу, интерфейс не блокируется, результат приходит опросом.
-            VERIFY_ACTIVE.add(mid)
-            verify_thread = threading.Thread(
-                target=_verify_job, args=(mid, content, src, settings),
-                daemon=True, name=f"answer-verification-{mid}",
-            )
-            with _VERIFY_THREADS_LOCK:
-                _VERIFY_THREADS[mid] = verify_thread
             try:
-                verify_thread.start()
+                ANSWER_VERIFICATION.start(mid, content, src, settings)
             except Exception as exc:
-                with _VERIFY_THREADS_LOCK:
-                    _VERIFY_THREADS.pop(mid, None)
-                VERIFY_ACTIVE.discard(mid)
                 stats.pop("verifying", None)
                 stats["verification"] = {
                     "status": "error",
