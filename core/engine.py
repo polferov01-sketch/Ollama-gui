@@ -984,9 +984,9 @@ def _(h, m, qs):
 @route("POST", "/api/reranker/test")
 def _(h, m, qs):
     """Ручная проверка reranker: загружает модель (если ещё нет) и сравнивает оценки релевантного и нерелевантного фрагментов."""
-    res = KNOWLEDGE.reranker_selftest(model_name=S.get("reranker_model") or "BAAI/bge-reranker-v2-m3",
+    res = RUNTIME.knowledge_service.reranker_selftest(model_name=S.get("reranker_model") or "BAAI/bge-reranker-v2-m3",
                                       device=S.get("reranker_device", "auto"))
-    res["status"] = KNOWLEDGE.reranker_status(model_name=S.get("reranker_model") or "BAAI/bge-reranker-v2-m3",
+    res["status"] = RUNTIME.knowledge_service.reranker_status(model_name=S.get("reranker_model") or "BAAI/bge-reranker-v2-m3",
                                               enabled=bool(S.get("reranker_enabled", True)), device=S.get("reranker_device", "auto"))
     h.js(res)
 
@@ -1063,7 +1063,7 @@ def _(h, m, qs):
     st["gpu"] = _gpu_info()
     st["tess"], st["langs"] = _tess_info()
     exe = _abbyy_exe(); st["abbyy"] = bool(exe); st["abbyy_path"] = exe or ""; st["ocr_engine"] = S.get("ocr_engine", "tesseract")
-    st["reranker"] = KNOWLEDGE.reranker_status(
+    st["reranker"] = RUNTIME.knowledge_service.reranker_status(
         model_name=S.get("reranker_model", "BAAI/bge-reranker-v2-m3"),
         enabled=bool(S.get("reranker_enabled", True)),
         device=S.get("reranker_device", "auto"),
