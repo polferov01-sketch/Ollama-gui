@@ -483,7 +483,7 @@ def start_document_analysis(doc_id, project_id):
 
 
 from core.http_routes import (register_settings_routes, register_static_routes,
-                              register_project_chat_routes)  # noqa: E402
+                              register_project_chat_routes, register_document_read_routes)  # noqa: E402
 
 register_settings_routes(ROUTES, service=SETTINGS_UPDATE_SERVICE)
 register_project_chat_routes(
@@ -491,6 +491,8 @@ register_project_chat_routes(
     default_project_id=default_project_id, meta_set=meta_set,
     delete_documents=delete_documents, bump=bump, fix_stats=fix_stats,
 )
+register_document_read_routes(ROUTES, query=q, active_project_id=active_project_id,
+                              files_dir=os.path.join(DATA, "files"))
 
 @route("POST", "/api/reranker/test")
 def _(h, m, qs):
@@ -600,47 +602,6 @@ def _(h, m, qs):
         except Exception: run["result"] = None
     h.js({"run": run, "sections": sections})
 
-@route("GET", "/api/docs")
-def _(h, m, qs): h.js(q("SELECT id,name,orig,ext,size,status,progress,error,pages,ocr_pages,chunks FROM documents WHERE project_id=? ORDER BY id DESC", (active_project_id(),)))
-
-@route("GET", r"/api/docs/(\d+)/detail")
-def _(h, m, qs):
-    did = int(m[1])
-    rows = q("SELECT id,name,orig,ext,size,status,progress,error,pages,ocr_pages,chunks,chars,chunk_size,chunk_overlap,summary,created "
-             "FROM documents WHERE id=? AND project_id=?", (did, active_project_id()))
-    if not rows: return h.js({"error": "Документ не найден в текущем проекте"}, 404)
-    h.js(rows[0])
-
-@route("GET", r"/api/docs/(\d+)/text")
-def _(h, m, qs):
-    did = int(m[1])
-    try:
-        offset = max(0, int(qs.get("offset", "0")))
-        limit = max(1000, min(100000, int(qs.get("limit", "40000"))))
-    except (TypeError, ValueError):
-        return h.js({"error": "Некорректные параметры фрагмента текста"}, 400)
-    rows = q("SELECT length(COALESCE(fulltext,'')) AS total,substr(COALESCE(fulltext,''),?,?) AS text "
-             "FROM documents WHERE id=? AND project_id=?", (offset + 1, limit, did, active_project_id()))
-    if not rows: return h.js({"error": "Документ не найден в текущем проекте"}, 404)
-    total = int(rows[0]["total"] or 0)
-    h.js({"offset": offset, "limit": limit, "total": total, "text": rows[0]["text"] or "", "next": offset + limit if offset + limit < total else None})
-
-@route("GET", r"/api/docs/(\d+)/chunks")
-def _(h, m, qs):
-    did = int(m[1])
-    try:
-        offset = max(0, int(qs.get("offset", "0")))
-        limit = max(1, min(100, int(qs.get("limit", "24"))))
-    except (TypeError, ValueError):
-        return h.js({"error": "Некорректные параметры списка фрагментов"}, 400)
-    exists = q("SELECT id,chunks FROM documents WHERE id=? AND project_id=?", (did, active_project_id()))
-    if not exists: return h.js({"error": "Документ не найден в текущем проекте"}, 404)
-    rows = q("SELECT id,page,heading,text FROM chunks WHERE doc_id=? ORDER BY id LIMIT ? OFFSET ?", (did, limit, offset))
-    for ix, row in enumerate(rows, offset + 1):
-        row["number"] = ix
-    h.js({"doc_id": did, "total": int(exists[0]["chunks"] or 0), "offset": offset, "limit": limit,
-          "chunks": rows, "next": offset + limit if offset + limit < int(exists[0]["chunks"] or 0) else None})
-
 @route("POST", "/api/upload")
 def _(h, m, qs):
     name = os.path.basename(qs.get("name", "doc").replace("\\", "/")); ext = os.path.splitext(name)[1].lower()
@@ -707,27 +668,6 @@ def _(h, m, qs):
         raise
     if qs.get("chat"): q("INSERT OR IGNORE INTO chat_docs VALUES(?,?)", (int(qs["chat"]), did))
     h.js({"id": did, "replaced": replaced, "dup": dup})
-
-@route("GET", r"/api/docs/(\d+)/open")
-def _(h, m, qs):
-    # Открывает оригинал PDF (браузер сам перейдёт на страницу по #page=N) или извлечённый текст остальных форматов.
-    did = int(m[1]); r = q("SELECT name,ext FROM documents WHERE id=? AND project_id=?", (did, active_project_id()))
-    if not r: return h.js({"error": "Документ не найден в текущем проекте"}, 404)
-    path = f"{DATA}/files/{did}{r[0]['ext']}"
-    if r[0]["ext"] == ".pdf" and os.path.exists(path):
-        h.send_response(200); h.send_header("Content-Type", "application/pdf"); h.send_header("Content-Length", str(os.path.getsize(path)))
-        h.send_header("Content-Disposition", "inline"); h.end_headers()
-        with open(path, "rb") as f: shutil.copyfileobj(f, h.wfile, 1 << 20)
-        return
-    b = (r[0]["name"] + "\n" + "=" * 40 + "\n\n" + (q("SELECT fulltext FROM documents WHERE id=?", (did,))[0]["fulltext"] or "")).encode("utf-8")
-    h.send_response(200); h.send_header("Content-Type", "text/plain; charset=utf-8"); h.send_header("Content-Length", str(len(b))); h.end_headers(); h.wfile.write(b)
-
-@route("PATCH", r"/api/docs/(\d+)")
-def _(h, m, qs):
-    n = (h.jbody().get("name") or "").strip(); did = int(m[1])
-    if not q("SELECT id FROM documents WHERE id=? AND project_id=?", (did, active_project_id())): return h.js({"error": "Документ не найден в текущем проекте"}, 404)
-    if n: q("UPDATE documents SET name=? WHERE id=?", (n[:200], did))
-    h.js({"ok": 1})
 
 @route("POST", r"/api/docs/(\d+)/retry")
 def _(h, m, qs):

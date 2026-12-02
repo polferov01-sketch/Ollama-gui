@@ -233,3 +233,80 @@ def register_project_chat_routes(
         "projects": (list_projects, create_project, activate_project, rename_project, delete_project),
         "chats": (list_chats, create_chat, get_chat, update_chat, delete_chat),
     }
+
+
+
+def register_document_read_routes(registry, *, query, active_project_id, files_dir):
+    """Регистрирует чтение документов и переименование через явные зависимости."""
+    import os
+    import shutil
+
+    @registry.route("GET", "/api/docs")
+    def list_documents(handler, _match, _query):
+        handler.js(query("SELECT id,name,orig,ext,size,status,progress,error,pages,ocr_pages,chunks FROM documents WHERE project_id=? ORDER BY id DESC", (active_project_id(),)))
+
+    @registry.route("GET", r"/api/docs/(\d+)/detail")
+    def document_detail(handler, match, _query):
+        rows = query("SELECT id,name,orig,ext,size,status,progress,error,pages,ocr_pages,chunks,chars,chunk_size,chunk_overlap,summary,created FROM documents WHERE id=? AND project_id=?", (int(match[1]), active_project_id()))
+        if not rows: return handler.js({"error": "Документ не найден в текущем проекте"}, 404)
+        handler.js(rows[0])
+
+    @registry.route("GET", r"/api/docs/(\d+)/text")
+    def document_text(handler, match, params):
+        try:
+            offset = max(0, int(params.get("offset", "0")))
+            limit = max(1000, min(100000, int(params.get("limit", "40000"))))
+        except (TypeError, ValueError):
+            return handler.js({"error": "Некорректные параметры фрагмента текста"}, 400)
+        rows = query("SELECT length(COALESCE(fulltext,'')) AS total,substr(COALESCE(fulltext,''),?,?) AS text FROM documents WHERE id=? AND project_id=?", (offset + 1, limit, int(match[1]), active_project_id()))
+        if not rows: return handler.js({"error": "Документ не найден в текущем проекте"}, 404)
+        total = int(rows[0]["total"] or 0)
+        handler.js({"offset": offset, "limit": limit, "total": total, "text": rows[0]["text"] or "", "next": offset + limit if offset + limit < total else None})
+
+    @registry.route("GET", r"/api/docs/(\d+)/chunks")
+    def document_chunks(handler, match, params):
+        try:
+            offset = max(0, int(params.get("offset", "0")))
+            limit = max(1, min(100, int(params.get("limit", "24"))))
+        except (TypeError, ValueError):
+            return handler.js({"error": "Некорректные параметры списка фрагментов"}, 400)
+        did = int(match[1])
+        exists = query("SELECT id,chunks FROM documents WHERE id=? AND project_id=?", (did, active_project_id()))
+        if not exists: return handler.js({"error": "Документ не найден в текущем проекте"}, 404)
+        rows = query("SELECT id,page,heading,text FROM chunks WHERE doc_id=? ORDER BY id LIMIT ? OFFSET ?", (did, limit, offset))
+        for number, row in enumerate(rows, offset + 1): row["number"] = number
+        total = int(exists[0]["chunks"] or 0)
+        handler.js({"doc_id": did, "total": total, "offset": offset, "limit": limit, "chunks": rows, "next": offset + limit if offset + limit < total else None})
+
+    @registry.route("GET", r"/api/docs/(\d+)/open")
+    def open_document(handler, match, _query):
+        did = int(match[1])
+        rows = query("SELECT name,ext FROM documents WHERE id=? AND project_id=?", (did, active_project_id()))
+        if not rows: return handler.js({"error": "Документ не найден в текущем проекте"}, 404)
+        path = os.path.join(files_dir, f"{did}{rows[0]['ext']}")
+        if rows[0]["ext"] == ".pdf" and os.path.exists(path):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/pdf")
+            handler.send_header("Content-Length", str(os.path.getsize(path)))
+            handler.send_header("Content-Disposition", "inline")
+            handler.end_headers()
+            with open(path, "rb") as source: shutil.copyfileobj(source, handler.wfile, 1 << 20)
+            return
+        fulltext = query("SELECT fulltext FROM documents WHERE id=?", (did,))[0]["fulltext"] or ""
+        body = (rows[0]["name"] + "\n" + "=" * 40 + "\n\n" + fulltext).encode("utf-8")
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/plain; charset=utf-8")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    @registry.route("PATCH", r"/api/docs/(\d+)")
+    def rename_document(handler, match, _query):
+        name = (handler.jbody().get("name") or "").strip()
+        did = int(match[1])
+        if not query("SELECT id FROM documents WHERE id=? AND project_id=?", (did, active_project_id())):
+            return handler.js({"error": "Документ не найден в текущем проекте"}, 404)
+        if name: query("UPDATE documents SET name=? WHERE id=?", (name[:200], did))
+        handler.js({"ok": 1})
+
+    return list_documents, document_detail, document_text, document_chunks, open_document, rename_document
