@@ -209,7 +209,7 @@ class DocumentProcessingDatabaseTests(unittest.TestCase):
         )[0]
         self.assertEqual(document, {
             "status": "ready",
-            "fulltext": "[стр. 2]\\nfresh extracted body",
+            "fulltext": "[стр. 2]" + chr(10) + "fresh extracted body",
             "pages": 1,
             "ocr_pages": 0,
             "chunks": 1,
