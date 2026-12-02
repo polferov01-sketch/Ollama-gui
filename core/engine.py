@@ -482,9 +482,14 @@ def start_document_analysis(doc_id, project_id):
     return ANALYZER.start(doc_id, project_id)
 
 
-from core.http_routes import register_settings_routes, register_static_routes  # noqa: E402
+from core.http_routes import (register_settings_routes, register_static_routes,\n                              register_project_chat_routes)  # noqa: E402
 
 register_settings_routes(ROUTES, service=SETTINGS_UPDATE_SERVICE)
+register_project_chat_routes(
+    ROUTES, query=q, database=DATABASE, active_project_id=active_project_id,
+    default_project_id=default_project_id, meta_set=meta_set,
+    delete_documents=delete_documents, bump=bump, fix_stats=fix_stats,
+)
 
 @route("POST", "/api/reranker/test")
 def _(h, m, qs):
@@ -574,118 +579,6 @@ def _(h, m, qs):
         device=S.get("reranker_device", "auto"),
     )
     h.js(st)
-
-@route("GET", "/api/projects")
-def _(h, m, qs):
-    h.js({"projects": q("SELECT id,name,created FROM projects ORDER BY CASE WHEN name='По умолчанию' THEN 0 ELSE 1 END,name COLLATE NOCASE"), "active_id": active_project_id()})
-
-@route("POST", "/api/projects")
-def _(h, m, qs):
-    name = str(h.jbody().get("name", "")).strip()
-    if not name or len(name) > 80: return h.js({"error": "Название проекта: от 1 до 80 символов"}, 400)
-    try: pid = q("INSERT INTO projects(name,created) VALUES(?,?)", (name, time.time()), True)
-    except sqlite3.IntegrityError: return h.js({"error": "Проект с таким названием уже существует"}, 409)
-    meta_set("active_project_id", pid); h.js({"ok": 1, "id": pid})
-
-@route("PUT", "/api/projects/active")
-def _(h, m, qs):
-    pid = int(h.jbody().get("id", 0))
-    if not q("SELECT id FROM projects WHERE id=?", (pid,)): return h.js({"error": "Проект не найден"}, 404)
-    meta_set("active_project_id", pid); h.js({"ok": 1, "id": pid})
-
-@route("PATCH", r"/api/projects/(\d+)")
-def _(h, m, qs):
-    pid = int(m[1]); name = str(h.jbody().get("name", "")).strip()
-    row = q("SELECT name FROM projects WHERE id=?", (pid,))
-    if not row: return h.js({"error": "Проект не найден"}, 404)
-    if row[0]["name"] == "По умолчанию": return h.js({"error": "Проект «По умолчанию» нельзя переименовать"}, 400)
-    if not name or len(name) > 80: return h.js({"error": "Название проекта: от 1 до 80 символов"}, 400)
-    try: q("UPDATE projects SET name=? WHERE id=?", (name, pid))
-    except sqlite3.IntegrityError: return h.js({"error": "Проект с таким названием уже существует"}, 409)
-    h.js({"ok": 1})
-
-@route("DELETE", r"/api/projects/(\d+)")
-def _(h, m, qs):
-    pid = int(m[1]); default_id = default_project_id()
-    if pid == default_id: return h.js({"error": "Проект «По умолчанию» нельзя удалить"}, 400)
-    if not q("SELECT id FROM projects WHERE id=?", (pid,)): return h.js({"error": "Проект не найден"}, 404)
-    if qs.get("mode") == "purge":
-        # Полное удаление: документы (с файлами и индексами), чаты с сообщениями и сам проект.
-        n = delete_documents([r["id"] for r in q("SELECT id FROM documents WHERE project_id=?", (pid,))])
-        q("DELETE FROM chats WHERE project_id=?", (pid,)); q("DELETE FROM projects WHERE id=?", (pid,))
-        if active_project_id() == pid: meta_set("active_project_id", default_id)
-        bump(); return h.js({"ok": 1, "purged_docs": n})
-    # Режим merge: удаляется только контейнер проекта; чаты и документы переезжают в «По умолчанию».
-    c = DATABASE.connect(timeout=30); c.execute("PRAGMA foreign_keys=ON")
-    try:
-        c.execute("BEGIN IMMEDIATE")
-        # Справочник — часть базы знаний проекта: переносим записи вместе с документами.
-        # При совпадении нормализованного обозначения сохраняем уже существующую запись
-        # целевого проекта, чтобы не терять его локальное определение.
-        c.execute(
-            "INSERT OR IGNORE INTO glossary_entries(project_id,term,normalized_term,expansion,notes,created,updated) "
-            "SELECT ?,term,normalized_term,expansion,notes,created,updated FROM glossary_entries WHERE project_id=?",
-            (default_id, pid),
-        )
-        c.execute("INSERT INTO manual_knowledge(project_id,title,text,source_doc_id,source_page,source_chunk_id,created,updated) "
-                  "SELECT ?,title,text,source_doc_id,source_page,source_chunk_id,created,updated FROM manual_knowledge WHERE project_id=?",
-                  (default_id, pid))
-        c.execute("DELETE FROM manual_knowledge WHERE project_id=?", (pid,))
-        c.execute("UPDATE chats SET project_id=? WHERE project_id=?", (default_id, pid))
-        c.execute("UPDATE documents SET project_id=? WHERE project_id=?", (default_id, pid))
-        c.execute("DELETE FROM projects WHERE id=?", (pid,)); c.commit()
-    except Exception:
-        c.rollback(); raise
-    finally: c.close()
-    if active_project_id() == pid: meta_set("active_project_id", default_id)
-    bump(); h.js({"ok": 1, "moved_to": default_id})
-
-@route("GET", "/api/chats")
-def _(h, m, qs): h.js(q("SELECT id,title,scope,project_id FROM chats WHERE project_id=? ORDER BY updated DESC", (active_project_id(),)))
-
-@route("POST", "/api/chats")
-def _(h, m, qs): h.js({"id": q("INSERT INTO chats(title,scope,updated,project_id) VALUES('Новый чат','all',?,?)", (time.time(), active_project_id()), True)})
-
-@route("GET", r"/api/chats/(\d+)")
-def _(h, m, qs):
-    i = int(m[1]); c = q("SELECT id,title,scope,project_id FROM chats WHERE id=? AND project_id=?", (i, active_project_id()))
-    if not c: return h.js({"error": "Чат не найден"}, 404)
-    msgs = q("SELECT id,role,content,thinking,sources,stats,rating FROM messages WHERE chat_id=? ORDER BY id", (i,))
-    for x in msgs:
-        if x["stats"]: x["stats"] = json.dumps(fix_stats(x["id"], x["stats"]), ensure_ascii=False)
-    h.js({"chat": c[0], "docs": [r["doc_id"] for r in q("SELECT doc_id FROM chat_docs WHERE chat_id=?", (i,))], "msgs": msgs})
-
-@route("PATCH", r"/api/chats/(\d+)")
-def _(h, m, qs):
-    b = h.jbody(); i = int(m[1])
-    if not q("SELECT id FROM chats WHERE id=? AND project_id=?", (i, active_project_id())): return h.js({"error": "Чат не найден в текущем проекте"}, 404)
-    if "scope" in b:
-        if b["scope"] not in ("all", "selected"): return h.js({"error": "Некорректная область поиска"}, 400)
-        q("UPDATE chats SET scope=? WHERE id=?", (b["scope"], i))
-    if "title" in b:
-        t = b["title"]
-        if not isinstance(t, str) or not t.strip() or len(t.strip()) > 200: return h.js({"error": "Название чата: от 1 до 200 символов"}, 400)
-        q("UPDATE chats SET title=? WHERE id=?", (t.strip(), i))
-    h.js({"ok": 1})
-
-@route("DELETE", r"/api/chats/(\d+)")
-def _(h, m, qs):
-    if not q("SELECT id FROM chats WHERE id=? AND project_id=?", (int(m[1]), active_project_id())): return h.js({"error": "Чат не найден в текущем проекте"}, 404)
-    q("DELETE FROM chats WHERE id=?", (int(m[1]),)); h.js({"ok": 1})
-
-@route("PUT", r"/api/chats/(\d+)/docs")
-def _(h, m, qs):
-    i = int(m[1]); pid = active_project_id()
-    if not q("SELECT id FROM chats WHERE id=? AND project_id=?", (i, pid)): return h.js({"error": "Чат не найден в текущем проекте"}, 404)
-    ids = [int(x) for x in h.jbody().get("ids", [])]
-    valid = {r["id"] for r in q("SELECT id FROM documents WHERE project_id=?", (pid,))}
-    if any(x not in valid for x in ids): return h.js({"error": "Нельзя прикрепить документ из другого проекта"}, 400)
-    c = DATABASE.connect(timeout=60); c.execute("PRAGMA busy_timeout=60000")
-    try:
-        c.execute("DELETE FROM chat_docs WHERE chat_id=?", (i,))
-        c.executemany("INSERT OR IGNORE INTO chat_docs VALUES(?,?)", [(i, d) for d in ids]); c.commit()
-    finally: c.close()
-    h.js({"ok": 1})
 
 @route("POST", r"/api/docs/(\d+)/analysis")
 def _(h, m, qs):
