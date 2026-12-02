@@ -6,8 +6,53 @@
 """
 import json
 import logging
+import re
+import threading
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
+
+
+
+
+
+class RouteRegistry:
+    """Реестр HTTP-маршрутов: компилирует пути и сохраняет порядок регистрации."""
+
+    def __init__(self):
+        self.routes = []
+
+    def route(self, method, path):
+        pattern = re.compile(path + "$")
+
+        def register(callback):
+            self.routes.append((method, pattern, callback))
+            return callback
+
+        return register
+
+    def create_handler(self, max_json_bytes, logger=None):
+        """Передаёт обработчику живой список: маршруты регистрируются после создания H."""
+        return create_handler(self.routes, max_json_bytes, logger=logger)
+
+
+def serialize_by_key(key_getter):
+    """Сериализует обработчики с одинаковым ключом, не блокируя разные ключи."""
+    if not callable(key_getter):
+        raise TypeError("key_getter должен быть вызываемым объектом")
+
+    locks = {}
+    locks_guard = threading.Lock()
+
+    def decorate(handler):
+        def wrapped(request_handler, match, query):
+            key = key_getter(request_handler, match, query)
+            with locks_guard:
+                lock = locks.setdefault(key, threading.RLock())
+            with lock:
+                return handler(request_handler, match, query)
+        return wrapped
+
+    return decorate
 
 
 class BadRequest(ValueError):

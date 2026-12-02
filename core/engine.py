@@ -358,11 +358,14 @@ def fix_stats(mid, raw):
     return st
 
 # ───────────────────────── HTTP ─────────────────────────
-R = []
-from core.http_server import BadRequest, ClientGone, create_handler  # noqa: E402
+from core.http_server import (  # noqa: E402
+    BadRequest, ClientGone, RouteRegistry, create_handler, serialize_by_key,
+)
 
-_CHAT_LOCKS = {}
-_CHAT_LOCKS_GUARD = threading.Lock()
+ROUTES = RouteRegistry()
+R = ROUTES.routes  # legacy alias
+route = ROUTES.route
+serialized_chat = serialize_by_key(lambda _handler, match, _query: int(match[1]))
 _STATE_LOCK = threading.RLock()   # короткие критические секции: проверка дубликатов + вставка, постановка в очередь
 
 def delete_documents(ids):
@@ -394,20 +397,7 @@ def delete_documents(ids):
     finally:
         for lk in reversed(locks): lk.release()
 
-def serialized_chat(handler):
-    def wrapped(h, m, qs):
-        cid = int(m[1])
-        with _CHAT_LOCKS_GUARD:
-            lock = _CHAT_LOCKS.setdefault(cid, threading.RLock())
-        with lock:
-            return handler(h, m, qs)
-    return wrapped
-
-def route(m, p):
-    def d(f): R.append((m, re.compile(p + "$"), f)); return f
-    return d
-
-H = create_handler(R, MAX_JSON_BYTES, logger=logging)
+H = ROUTES.create_handler(MAX_JSON_BYTES, logger=logging)
 
 
 
