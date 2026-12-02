@@ -1697,30 +1697,18 @@ def make_server():
         except OSError as e: last = e
     raise SystemExit(f"Не удалось занять порт {base}–{base + 10}: {last}")
 
-def main():
-    if not acquire_single_instance():
-        raise SystemExit("Приложение уже запущено (эта база данных используется другим экземпляром).")
-    _backup_db()
-    init_db()
-    logging.info("Запуск локального GUI %s", APP_VERSION)
-    if np is None:
-        print("ВНИМАНИЕ: не установлен numpy — поиск по документам будет очень медленным. pip install numpy")
-    if not HAS_PIL:
-        print("ВНИМАНИЕ: не установлен Pillow — предобработка сканов для OCR отключена. pip install Pillow")
-    for r in q("SELECT id FROM documents WHERE status IN ('queued','processing')"): JOBS.put(r["id"])
-    threading.Thread(target=worker, daemon=True).start()
-    def _prewarm_index():
-        # Первая полная сборка индекса идёт в фоне при старте, а не во время первого вопроса пользователя.
+def release_single_instance():
+    """Освобождает межпроцессную блокировку после завершения сервера."""
+    global _LOCK_FH
+    if _LOCK_FH is not None:
         try:
-            t0 = time.time(); n = len(index()["ids"])
-            logging.info("Индекс эмбеддингов построен заранее: %s фрагментов за %.2f с", n, time.time() - t0)
-        except Exception: logging.exception("Не удалось заранее построить индекс эмбеддингов")
-    threading.Thread(target=_prewarm_index, daemon=True, name="index-prewarm").start()
-    srv, port = make_server()
-    url = f"http://127.0.0.1:{port}"; print("Интерфейс:", url, "(Ctrl+C — выход)")
-    threading.Timer(1, lambda: webbrowser.open(url)).start()
-    try: srv.serve_forever()
-    except KeyboardInterrupt: pass
+            _LOCK_FH.close()
+        finally:
+            _LOCK_FH = None
 
-if __name__ == "__main__":
-    main()
+
+def main():
+    """Обратная совместимость для старого импорта core.engine.main."""
+    from core.application import run
+    return run(__import__(__name__, fromlist=["*"]))
+

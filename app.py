@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Единственная точка запуска автономного GUI Qwen + Ollama."""
+"""Тонкая точка входа автономного GUI Ollama."""
 from pathlib import Path
 import sys
 
@@ -10,13 +10,13 @@ if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
 CORE_DIR = PROJECT_DIR / "core"
-if not all((CORE_DIR / n).is_file() for n in ("__init__.py", "engine.py", "textutil.py")):
+if not all((CORE_DIR / n).is_file() for n in ("__init__.py", "engine.py", "application.py", "textutil.py")):
     raise SystemExit(
-        "Не найдена папка core с файлами __init__.py, engine.py и textutil.py. "
+        "Не найдена папка core с необходимыми файлами. "
         "Распакуйте архив целиком, сохранив структуру папок."
     )
 
-from core.engine import main
+from core.application import main
 
 if __name__ == "__main__":
     main()
