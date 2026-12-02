@@ -69,7 +69,7 @@ class SettingsUpdateServiceTests(unittest.TestCase):
             ({"num_ctx": 1024}, "num_ctx"),
             ({"think": 1}, "think"),
             ({"ocr_mode": "sometimes"}, "ocr_mode"),
-            ({"ollama_url": "https://example.com:11434"}, "автономном режиме"),
+            ({"ollama_url": "https://example.com:11434"}, "автономного режима"),
             ({"chunk_size": 200, "chunk_overlap": 150}, "chunk_overlap"),
         ]
         for payload, expected in cases:
