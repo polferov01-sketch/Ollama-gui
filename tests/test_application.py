@@ -51,6 +51,7 @@ class ApplicationTests(unittest.TestCase):
         runtime.document_processor.worker = engine.worker
         engine.create_runtime_context.return_value = runtime
         engine.attach_mock(runtime, "runtime")
+        engine.DEF = {"embed_model": "test-embed"}
         engine.APP_VERSION = "test"
         engine.np = object()
         engine.HAS_PIL = True
