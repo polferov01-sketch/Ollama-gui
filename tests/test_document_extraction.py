@@ -46,7 +46,7 @@ class DocumentExtractorTests(unittest.TestCase):
 
     def test_docx_extracts_paragraphs_and_table_cells_without_reordering(self):
         path = os.path.join(self.temp.name, "source.docx")
-        document = b'''<?xml version="1.0" encoding="UTF-8"?>
+        document = '''<?xml version="1.0" encoding="UTF-8"?>
         <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
           <w:body>
             <w:p><w:r><w:t>Первый абзац</w:t></w:r></w:p>
@@ -56,7 +56,7 @@ class DocumentExtractorTests(unittest.TestCase):
             </w:tr></w:tbl>
             <w:p><w:r><w:t>Последний абзац</w:t></w:r></w:p>
           </w:body>
-        </w:document>'''
+        </w:document>'''.encode("utf-8")
         with zipfile.ZipFile(path, "w") as archive:
             archive.writestr("word/document.xml", document)
         result = self.extractor.extract(path, ".docx", lambda _message: None)

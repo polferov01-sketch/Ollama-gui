@@ -41,6 +41,9 @@ _IMG = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+ABBYY_BATCH = 50
+ABBYY_MIN_LAYER_CHARS = 80
+ABBYY_MIXED_RASTER = 0.03
 
 
 class Cancelled(Exception):
@@ -71,7 +74,6 @@ class DocumentExtractor:
         self.max_xlsx_cells = max_xlsx_cells
         self._ctx = threading.local()
 
-    _IMG = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
 
     def _skew(self, im):
         """Угол (в градусах, против часовой) для выравнивания: максимум контраста профиля строк текста. Работает по «чернильности», без порога."""
@@ -290,10 +292,6 @@ class DocumentExtractor:
         return result
 
     # ───────────────────────── ABBYY FineReader (FineCmd.exe) ─────────────────────────
-    ABBYY_BATCH = 50            # страниц PDF за один запуск ABBYY: прогресс, отмена, ограничение времени
-    ABBYY_MIN_LAYER_CHARS = 80  # меньше значимых символов в текстовом слое — страница считается требующей OCR
-    ABBYY_MIXED_RASTER = 0.03   # режим mixed: доля площади страницы под растровыми вставками (штамп, таблица-картинка, схема)
-    self._ctx = threading.local()    # self._ctx.embedded=True: идёт извлечение изображений из DOCX/XLSX
 
 
     def _abbyy_exe(self, ):
@@ -325,12 +323,12 @@ class DocumentExtractor:
 
 
     def ocr(self, data, ext=".png"):
-        """OCR одного изображения выбранным движком. При ocr_engine=self.abbyy и сбое ABBYY — Tesseract (если включено).
+        """OCR одного изображения выбранным движком. При ocr_engine=abbyy и сбое ABBYY — Tesseract (если включено).
 
         Изображения внутри DOCX/XLSX по умолчанию остаются на Tesseract: запуск ABBYY на каждую
         маленькую картинку слишком медленный. Включается настройкой abbyy_embedded_images.
         """
-        use_abbyy = self.settings.get("ocr_engine") == "self.abbyy" and (
+        use_abbyy = self.settings.get("ocr_engine") == "abbyy" and (
             not getattr(self._ctx, "embedded", False) or self.settings.get("abbyy_embedded_images"))
         if use_abbyy:
             try:
@@ -395,8 +393,6 @@ class DocumentExtractor:
         except Exception:
             return t
 
-    W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-    A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 
     def _find_local_exe(self, names):
         """Ищет конвертер в PATH и рядом с portable-приложением."""
@@ -469,7 +465,6 @@ class DocumentExtractor:
                            "Поместите portable LibreOffice (soffice.exe) в папку LibreOffice\\program рядом с app.py, "
                            "либо добавьте antiword.exe в tools\\. Если Microsoft Word уже установлен, можно использовать его через COM.")
 
-    MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 
     def _page_scan_coverage(self, pg):
         """True — страница в основном занята картинкой (скан), False — нет, None — определить не удалось."""
@@ -695,7 +690,7 @@ class DocumentExtractor:
 
     def _extract_pdf(self, p, pr, mode):
         """Выбор движка для PDF. При сбое ABBYY и включённом abbyy_fallback — прежний путь через Tesseract."""
-        if self.settings.get("ocr_engine") == "self.abbyy" and mode != "never":
+        if self.settings.get("ocr_engine") == "abbyy" and mode != "never":
             try:
                 return self._extract_pdf_abbyy(p, pr, mode)
             except self.cancelled:
@@ -819,7 +814,7 @@ class DocumentExtractor:
         return str(v)
 
     def _extract_xlsx(self, p, pr):
-        if self.openpyxl is None: raise RuntimeError("Для XLSX установите self.openpyxl: pip install self.openpyxl")
+        if self.openpyxl is None: raise RuntimeError("Для XLSX установите openpyxl: pip install openpyxl")
         wb = self.openpyxl.load_workbook(p, read_only=True, data_only=True)
         wf = None
         try:  # вторая копия — чтобы вместо пустоты показать формулы, у которых нет кэшированного значения
@@ -832,7 +827,7 @@ class DocumentExtractor:
             for ws in wb.worksheets:
                 pr(f"Лист: {ws.title}")
                 # У read_only некоторые книги содержат неверный dimension ref; сброс
-                # заставляет self.openpyxl читать фактический XML диапазон листа.
+                # заставляет openpyxl читать фактический XML диапазон листа.
                 try: ws.reset_dimensions()
                 except Exception: pass
                 wsf = None
