@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from core.http_server import RouteRegistry
-from core.http_routes import register_static_routes
+from core.http_routes import register_static_routes, register_project_chat_routes
 
 
 class FakeHandler:
@@ -82,3 +82,39 @@ class StaticHttpRoutesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProjectChatRouteRegistrationTests(unittest.TestCase):
+    def test_registers_project_and_chat_routes_with_numeric_path_patterns(self):
+        registry = RouteRegistry()
+        register_project_chat_routes(
+            registry, query=lambda *_args: [], database=None,
+            active_project_id=lambda: 1, default_project_id=lambda: 1,
+            meta_set=lambda *_args: None, delete_documents=lambda _ids: 0,
+            bump=lambda: None, fix_stats=lambda _mid, raw: raw,
+        )
+        routes = {(method, pattern.pattern) for method, pattern, _handler in registry.routes}
+        self.assertIn(("GET", "/api/projects$​".replace("\u200b", "")), routes)
+        self.assertIn(("GET", r"/api/chats/(\d+)$"), routes)
+        self.assertIn(("PATCH", r"/api/projects/(\d+)$"), routes)
+
+    def test_project_list_keeps_legacy_payload_shape(self):
+        registry = RouteRegistry()
+        calls = []
+        def query(sql, args=(), write=False):
+            calls.append((sql, args, write))
+            return [{"id": 1, "name": "По умолчанию", "created": 0}]
+        register_project_chat_routes(
+            registry, query=query, database=None,
+            active_project_id=lambda: 1, default_project_id=lambda: 1,
+            meta_set=lambda *_args: None, delete_documents=lambda _ids: 0,
+            bump=lambda: None, fix_stats=lambda _mid, raw: raw,
+        )
+        handler = FakeHandler()
+        payload = {}
+        handler.js = lambda value, status=200: payload.update(value=value, status=status)
+        registry.routes[0][2](handler, None, {})
+        self.assertEqual(payload["status"], 200)
+        self.assertEqual(payload["value"]["active_id"], 1)
+        self.assertEqual(payload["value"]["projects"][0]["name"], "По умолчанию")
+        self.assertEqual(len(calls), 1)
