@@ -255,13 +255,13 @@ class ChatContextBuilder:
             with response:
                 text = json.loads(response.read())["message"]["content"]
             text = _strip_think(text)
-            lines = [line.strip().strip("«»\\"'\` ") for line in text.split("\n") if line.strip()]
+            lines = [line.strip().strip("«»\"'` ") for line in text.split("\n") if line.strip()]
             lexical = hypothetical = ""
             for line in lines:
                 if re.match(r"^ПОИСК\s*:", line, re.I):
-                    lexical = re.sub(r"^ПОИСК\s*:\s*", "", line, flags=re.I).strip().strip("«»\\"'\` ")
+                    lexical = re.sub(r"^ПОИСК\s*:\s*", "", line, flags=re.I).strip().strip("«»\"'` ")
                 elif re.match(r"^КОНТЕКСТ\s*:", line, re.I):
-                    hypothetical = re.sub(r"^КОНТЕКСТ\s*:\s*", "", line, flags=re.I).strip().strip("«»\\"'\` ")
+                    hypothetical = re.sub(r"^КОНТЕКСТ\s*:\s*", "", line, flags=re.I).strip().strip("«»\"'` ")
             if not lexical and lines:
                 lexical = re.sub(r"^(?:ПОИСК|КОНТЕКСТ)\s*:\s*", "", lines[0], flags=re.I).strip()
             if not hypothetical:
