@@ -1,6 +1,6 @@
 """Тесты оркестрации жизненного цикла приложения без реального Ollama."""
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 from core.application import Application
 
@@ -75,8 +75,22 @@ class ApplicationTests(unittest.TestCase):
             browser_open=opened.append,
         ).run()
 
+        engine.prepare_runtime.assert_called_once_with()
+        engine.migrate_settings.assert_called_once_with()
         engine._backup_db.assert_called_once_with()
         engine.init_db.assert_called_once_with()
+        self.assertLess(
+            engine.mock_calls.index(call.prepare_runtime()),
+            engine.mock_calls.index(call.acquire_single_instance()),
+        )
+        self.assertLess(
+            engine.mock_calls.index(call.acquire_single_instance()),
+            engine.mock_calls.index(call.migrate_settings()),
+        )
+        self.assertLess(
+            engine.mock_calls.index(call.migrate_settings()),
+            engine.mock_calls.index(call._backup_db()),
+        )
         self.assertEqual([call.args[0] for call in engine.JOBS.put.call_args_list], [17, 18])
         self.assertEqual([thread.name for thread in threads], ["document-worker", "index-prewarm"])
         self.assertTrue(all(thread.daemon and thread.started for thread in threads))
@@ -91,6 +105,7 @@ class ApplicationTests(unittest.TestCase):
         engine = self.make_engine(lock=False)
         with self.assertRaises(SystemExit):
             Application(engine, thread_factory=FakeThread, timer_factory=FakeTimer).run()
+        engine.migrate_settings.assert_not_called()
         engine._backup_db.assert_not_called()
         engine.init_db.assert_not_called()
         engine.release_single_instance.assert_not_called()

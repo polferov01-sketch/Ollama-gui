@@ -51,7 +51,7 @@ SCHEMA_VERSION = 5   # v5 = ручные приоритетные знания �
 
 PORT = 8765
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA = os.environ.get("QWEN_DATA_DIR") or os.path.join(BASE, "data"); os.makedirs(DATA + "/files", exist_ok=True)
+DATA = os.environ.get("QWEN_DATA_DIR") or os.path.join(BASE, "data")
 DB, SETF = DATA + "/app.db", DATA + "/settings.json"
 EXT = (".pdf", ".doc", ".docx", ".xlsx", ".xlsm", ".txt", ".md", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
 MAX_JSON_BYTES = 2 * 1024 * 1024
@@ -61,9 +61,27 @@ MAX_XLSX_CELLS = 600_000
 from concurrent.futures import ThreadPoolExecutor
 LOGF = os.path.join(DATA, "app.log")
 from logging.handlers import RotatingFileHandler
-_lh = RotatingFileHandler(LOGF, maxBytes=2_000_000, backupCount=3, encoding="utf-8")
-_lh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-logging.basicConfig(level=logging.INFO, handlers=[_lh])
+# Файловые ресурсы создаются только при явном запуске приложения.
+_LOG_HANDLER = None
+
+
+def prepare_runtime():
+    """Готовит каталог данных и файловое логирование; безопасно вызывать повторно."""
+    global _LOG_HANDLER
+    os.makedirs(os.path.join(DATA, "files"), exist_ok=True)
+    if _LOG_HANDLER is None:
+        handler = RotatingFileHandler(
+            LOGF, maxBytes=2_000_000, backupCount=3, encoding="utf-8"
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        logging.basicConfig(level=logging.INFO, handlers=[handler])
+        _LOG_HANDLER = handler
+
+
+def migrate_settings():
+    """Применяет совместимые миграции настроек после захвата блокировки экземпляра."""
+    _migrate_settings()
+
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 from core.settings import DEFAULT_SETTINGS as DEF, SettingsStore, ollama_url_ok as _ollama_url_ok  # noqa: E402
@@ -72,7 +90,7 @@ SETTINGS = SettingsStore(SETF)
 S = SETTINGS.values
 save_settings = SETTINGS.save
 _migrate_settings = SETTINGS.migrate
-_migrate_settings()
+# Миграция settings.json выполняется из application.run() после захвата блокировки.
 
 # ───────────────────────── БД ─────────────────────────
 
@@ -845,7 +863,7 @@ def start_document_analysis(doc_id, project_id):
 
 @route("GET", "/")
 def _(h, m, qs):
-    b = HTML.encode(); h.send_response(200); h.send_header("Content-Type", "text/html; charset=utf-8"); h.send_header("Content-Length", str(len(b)))
+    b = load_html().encode(); h.send_response(200); h.send_header("Content-Type", "text/html; charset=utf-8"); h.send_header("Content-Length", str(len(b)))
     h.send_header("Cache-Control", "no-cache"); h.send_header("X-Content-Type-Options", "nosniff"); h.end_headers(); h.wfile.write(b)
 
 @route("GET", "/favicon.ico")
@@ -1665,8 +1683,21 @@ def _(h, m, qs):
 
 # ───────────────────────── Интерфейс ─────────────────────────
 # Интерфейс вынесен в отдельные файлы web/templates и web/static.
-with open(os.path.join(BASE, "web", "templates", "index.html"), encoding="utf-8") as _ui_file:
-    HTML = _ui_file.read()
+HTML = None
+_HTML_LOCK = threading.Lock()
+
+
+def load_html():
+    """Ленивая загрузка HTML-шаблона: импорт движка не читает web-ресурсы."""
+    global HTML
+    if HTML is not None:
+        return HTML
+    with _HTML_LOCK:
+        if HTML is None:
+            template_path = os.path.join(BASE, "web", "templates", "index.html")
+            with open(template_path, encoding="utf-8") as template_file:
+                HTML = template_file.read()
+    return HTML
 
 _LOCK_FH = None
 

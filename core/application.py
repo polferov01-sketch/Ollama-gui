@@ -37,12 +37,16 @@ class Application:
         lock_acquired = False
 
         try:
+            # Каталог нужен для app.lock; остальная подготовка выполняется после блокировки.
+            engine.prepare_runtime()
             if not engine.acquire_single_instance():
                 raise SystemExit(
                     "Приложение уже запущено (эта база данных используется другим экземпляром)."
                 )
             lock_acquired = True
 
+            # Миграции settings.json не выполняются конкурентно двумя процессами.
+            engine.migrate_settings()
             engine._backup_db()
             engine.init_db()
             logging.info("Запуск локального GUI %s", engine.APP_VERSION)
