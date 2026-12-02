@@ -91,7 +91,7 @@ class ChatContextTests(unittest.TestCase):
             _settings(),
         )
 
-        self.assertTrue(any("индекс создан моделью old-embed" in item["x"] for item in warnings))
+        self.assertTrue(any("Индекс создан моделью old-embed" in item["x"] for item in warnings))
         self.assertIn("проверенное ручное знание", context)
         self.assertEqual(len(events), 1)
         self.assertTrue(events[0]["manual"])
