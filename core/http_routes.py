@@ -103,7 +103,7 @@ def register_project_chat_routes(
         meta_set("active_project_id", pid)
         handler.js({"ok": 1, "id": pid})
 
-    @registry.route("PATCH", r"/api/projects/(\\d+)")
+    @registry.route("PATCH", r"/api/projects/(\d+)")
     def rename_project(handler, match, _query):
         pid = int(match[1])
         name = str(handler.jbody().get("name", "")).strip()
@@ -120,7 +120,7 @@ def register_project_chat_routes(
             return handler.js({"error": "Проект с таким названием уже существует"}, 409)
         handler.js({"ok": 1})
 
-    @registry.route("DELETE", r"/api/projects/(\\d+)")
+    @registry.route("DELETE", r"/api/projects/(\d+)")
     def delete_project(handler, match, query_params):
         pid = int(match[1])
         default_id = default_project_id()
@@ -182,7 +182,7 @@ def register_project_chat_routes(
             (time.time(), active_project_id()), True,
         )})
 
-    @registry.route("GET", r"/api/chats/(\\d+)")
+    @registry.route("GET", r"/api/chats/(\d+)")
     def get_chat(handler, match, _query):
         chat_id = int(match[1])
         chats = query(
@@ -204,7 +204,7 @@ def register_project_chat_routes(
             "msgs": messages,
         })
 
-    @registry.route("PATCH", r"/api/chats/(\\d+)")
+    @registry.route("PATCH", r"/api/chats/(\d+)")
     def update_chat(handler, match, _query):
         body = handler.jbody()
         chat_id = int(match[1])
@@ -221,7 +221,7 @@ def register_project_chat_routes(
             query("UPDATE chats SET title=? WHERE id=?", (title.strip(), chat_id))
         handler.js({"ok": 1})
 
-    @registry.route("DELETE", r"/api/chats/(\\d+)")
+    @registry.route("DELETE", r"/api/chats/(\d+)")
     def delete_chat(handler, match, _query):
         chat_id = int(match[1])
         if not query("SELECT id FROM chats WHERE id=? AND project_id=?", (chat_id, active_project_id())):
