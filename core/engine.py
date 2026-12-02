@@ -585,29 +585,7 @@ def extract(p, ext, pr):
     return EXTRACTOR.extract(p, ext, pr)
 
 # ───────────────────────── Фоновая обработка документов ─────────────────────────
-JOBS = queue.Queue()
-_DOC_LOCKS = {}
-_DOC_LOCKS_GUARD = threading.Lock()
-
-def document_lock(doc_id):
-    with _DOC_LOCKS_GUARD:
-        return _DOC_LOCKS.setdefault(int(doc_id), threading.RLock())
-
-CANCEL = set()  # id документов, обработку которых нужно прервать
-
-def _check_cancel(i):
-    if i in CANCEL: raise Cancelled()
-
-def lock_document(doc_id, timeout=120):
-    """Блокировка документа с таймаутом: HTTP-запрос не зависает бесконечно за долгим OCR."""
-    lk = document_lock(doc_id)
-    if not lk.acquire(timeout=timeout):
-        raise TimeoutError("Документ ещё обрабатывается — повторите через минуту")
-    return lk
-
-def forget_document(doc_id):
-    with _DOC_LOCKS_GUARD: _DOC_LOCKS.pop(int(doc_id), None)
-    CANCEL.discard(int(doc_id))
+from core.document_processing import DocumentProcessor  # noqa: E402
 
 def auto_title(raw, ext):
     """Название по содержимому: сначала через модель чата, при сбое — первая осмысленная строка."""
@@ -630,137 +608,26 @@ def auto_title(raw, ext):
     t = re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|«»]+', "", t)).strip(" .-—#*")[:90].strip()
     return t + ext if len(t) >= 3 else ""
 
-MAX_CHUNK = 4000   # с запасом ниже контекста BGE-M3; учитываем шапку документа при эмбеддинге
-RECHUNK = set()    # документы, которые нужно переразбить из сохранённого текста (без повторного OCR)
 
-def _chunk_params():
-    """(размер, перекрытие) нарезки с учётом ограничений. Фрагмент не превышает размер, в том числе с перекрытием."""
-    cs = max(200, min(int(S["chunk_size"]), MAX_CHUNK))
-    return cs, max(0, min(int(S["chunk_overlap"]), cs // 2))
-
-def _stale_chunk_docs():
-    """Готовые документы, нарезанные иначе, чем сейчас. Документы без записи о нарезке (загружены раньше) считаем нарезанными по прежним 500/100."""
-    cs, co = _chunk_params()
-    return q("SELECT id FROM documents WHERE status='ready' AND chars>0 AND ((chunk_size IS NULL AND ?=0) OR (chunk_size IS NOT NULL AND (chunk_size!=? OR chunk_overlap!=?)))",
-             (int((cs, co) == (500, 100)), cs, co))
-
-def process(i):
-    drows = q("SELECT ext,name,orig,status FROM documents WHERE id=?", (i,))
-    if not drows: return
-    d = drows[0]
-    # Переразбиение: документ остаётся «готов» и участвует в поиске, пока старые фрагменты не заменены новыми одной транзакцией.
-    saved = None
-    if i in RECHUNK and d["status"] == "ready":
-        row = q("SELECT fulltext,pages,ocr_pages FROM documents WHERE id=?", (i,))[0]
-        if (row["fulltext"] or "").strip(): saved = row
-    source_path = f"{DATA}/files/{i}{d['ext']}"
-    if saved is None and not os.path.isfile(source_path): raise RuntimeError("Не найден исходный файл документа")
-    def pr(t):
-        _check_cancel(i)  # точка отмены: вызывается между страницами, картинками, пакетами эмбеддингов
-        if saved is not None: q("UPDATE documents SET progress=? WHERE id=?", (t, i))
-        else: q("UPDATE documents SET status='processing',progress=?,error=NULL WHERE id=?", (t, i))
-    name = d["name"]
-    if saved is not None:
-        pr("Переразбиение…")
-        pages = pages_from_fulltext(saved["fulltext"]); n, no = int(saved["pages"] or 1), int(saved["ocr_pages"] or 0)
-    else:
-        pr("Подготовка…")
-        bump(i)  # исключаем старые векторы документа на время переиндексации
-        pages, n, no = extract(source_path, d["ext"], pr)
-        if sum(len(t) for _, t in pages) > MAX_EXTRACTED_CHARS: raise RuntimeError(f"Извлечённый текст превышает лимит {MAX_EXTRACTED_CHARS:,} символов")
-        if S["auto_rename"] and d["orig"] and d["name"] == os.path.basename(d["orig"].replace("\\", "/")):
-            pr("Подбор названия…"); name = auto_title("\n".join(t for _, t in pages), d["ext"]) or name
-    ch = []  # [(page, chunk_text, heading)]
-    cur_heading = ""
-    csize, coverlap = _chunk_params()
-    for p, t in pages:
-        page_chunks = split_rich(t, csize, coverlap, initial_heading=cur_heading)
-        for c_txt, c_hdg in page_chunks:
-            ch.append((p, c_txt, c_hdg))
-            if c_hdg:
-                cur_heading = c_hdg
-    if not ch: raise RuntimeError("Текст не найден (в том числе после OCR)")
-    # Contextual Retrieval: добавляем контекстную шапку документа/страницы/раздела перед вычислением эмбеддингов
-    embed_inputs = []
-    for p, c_txt, c_hdg in ch:
-        meta_parts = [f"Документ: {name}"]
-        if p: meta_parts.append(f"Стр. {p}")
-        if c_hdg: meta_parts.append(f"Раздел: {c_hdg}")
-        embed_inputs.append("[" + " | ".join(meta_parts) + "]\n" + c_txt)
-    blobs = []
-    for k in range(0, len(embed_inputs), 16):
-        pr(f"Индексация {k}/{len(embed_inputs)}")
-        blobs += [array("f", nrm(v)).tobytes() for v in embed(embed_inputs[k:k + 16], background=True)]
-    full = saved["fulltext"] if saved is not None else "\n\n".join((f"[стр. {p}]\n" if p else "") + t for p, t in pages)
-    summary = make_doc_summary(pages)
-    _check_cancel(i)
-    c = DATABASE.connect(timeout=60); c.execute("PRAGMA foreign_keys=ON"); c.execute("PRAGMA busy_timeout=60000")
-    try:
-        c.execute("DELETE FROM chunks WHERE doc_id=?", (i,))
-        if HAS_FTS5:
-            c.execute("DELETE FROM chunks_fts WHERE doc_id=?", (i,))
-        c.executemany("INSERT INTO chunks(doc_id,page,heading,text,emb) VALUES(?,?,?,?,?)",
-                      [(i, p, hdg, t, b) for (p, t, hdg), b in zip(ch, blobs)])
-        if HAS_FTS5:
-            c.execute("INSERT INTO chunks_fts(rowid, text, chunk_id, doc_id) SELECT id, text, id, doc_id FROM chunks WHERE doc_id=?", (i,))
-        # Индексируем каждое обозначение с привязкой к конкретному чанку и странице.
-        # Старые записи по этому документу удаляются транзакционно вместе с заменой чанков.
-        c.execute("DELETE FROM identifier_index WHERE doc_id=?", (i,))
-        for cid, page_no, heading, chunk_text in c.execute(
-            "SELECT id,page,heading,text FROM chunks WHERE doc_id=?", (i,)
-        ).fetchall():
-            ids_here = _extract_identifiers(chunk_text or "")
-            if ids_here:
-                c.executemany(
-                    "INSERT OR IGNORE INTO identifier_index(doc_id,chunk_id,original,normalized,page,heading) VALUES(?,?,?,?,?,?)",
-                    [(i, cid, original, normalized, page_no, heading) for original, normalized in ids_here]
-                )
-        c.execute("UPDATE documents SET status='ready',progress='',error=NULL,pages=?,ocr_pages=?,chunks=?,chars=?,fulltext=?,summary=?,name=?,chunk_size=?,chunk_overlap=? WHERE id=?",
-                  (n, no, len(ch), len(full), full, summary, name, csize, coverlap, i))
-        c.commit()
-    finally:
-        c.close()
-    bump(i)
-
-def worker():
-    while True:
-        try:
-            i = JOBS.get()
-        except Exception:
-            logging.exception("Неожиданная ошибка worker-потока при получении задания")
-            continue
-        try:
-            with document_lock(i):
-                process(i)
-        except Cancelled:
-            logging.info("Обработка документа %s отменена", i)
-            CANCEL.discard(i)
-            try:
-                q("UPDATE documents SET status='error',progress='',error='Обработка отменена' WHERE id=? AND status='processing'", (i,))
-            except Exception:
-                logging.exception("Не удалось записать статус отмены для документа %s", i)
-            finally:
-                bump(i)
-        except Exception as e:
-            logging.exception("Ошибка обработки документа %s", i)
-            try:
-                st_row = q("SELECT status FROM documents WHERE id=?", (i,))
-                if i in RECHUNK and st_row and st_row[0]["status"] == "ready":
-                    # Переразбиение не удалось: прежние фрагменты целы, документ остаётся доступным для поиска.
-                    q("UPDATE documents SET progress='',error=? WHERE id=?", ("Переразбиение не выполнено: " + str(e)[:300], i))
-                else:
-                    q("UPDATE documents SET status='error',progress='',error=? WHERE id=?", (str(e)[:400], i))
-            except Exception:
-                logging.exception("Не удалось записать статус ошибки для документа %s", i)
-            finally:
-                # Инвалидируем индекс даже если запись статуса в БД не удалась.
-                bump(i)
-        finally:
-            RECHUNK.discard(i)
-            try:
-                JOBS.task_done()
-            except Exception:
-                logging.exception("Не удалось отметить задание %s завершённым", i)
+MAX_CHUNK = 4000
+PROCESSOR = DocumentProcessor(settings=S, data_dir=DATA, database=DATABASE, query=q,
+    has_fts5=lambda: HAS_FTS5, extract=extract, auto_title=auto_title, embed=embed, nrm=nrm,
+    split_rich=split_rich, pages_from_fulltext=pages_from_fulltext, make_doc_summary=make_doc_summary,
+    extract_identifiers=_extract_identifiers, bump=bump, cancelled=Cancelled,
+    max_extracted_chars=MAX_EXTRACTED_CHARS, max_chunk=MAX_CHUNK)
+JOBS = PROCESSOR.jobs
+_DOC_LOCKS = PROCESSOR.document_locks
+_DOC_LOCKS_GUARD = PROCESSOR.document_locks_guard
+CANCEL = PROCESSOR.cancelled_docs
+RECHUNK = PROCESSOR.rechunk_docs
+def document_lock(doc_id): return PROCESSOR.document_lock(doc_id)
+def _check_cancel(doc_id): return PROCESSOR.check_cancel(doc_id)
+def lock_document(doc_id, timeout=120): return PROCESSOR.lock_document(doc_id, timeout)
+def forget_document(doc_id): return PROCESSOR.forget_document(doc_id)
+def _chunk_params(): return PROCESSOR.chunk_params()
+def _stale_chunk_docs(): return PROCESSOR.stale_chunk_docs()
+def process(doc_id): return PROCESSOR.process(doc_id)
+def worker(): return PROCESSOR.worker()
 
 # ───────────────────────── RAG-контекст ─────────────────────────
 # ───────────────────────── Калибровка бюджета контекста по замерам Ollama ─────────────────────────
