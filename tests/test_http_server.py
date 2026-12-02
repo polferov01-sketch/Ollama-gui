@@ -128,13 +128,13 @@ class HttpServerTests(unittest.TestCase):
                 active -= 1
 
         wrapped = serialize_by_key(
-            lambda _handler, match, _query: match[1]
+            lambda _handler, match, _query: match.group(0)
         )(callback)
         barrier = threading.Barrier(3)
 
         def invoke():
             barrier.wait()
-            match = re.match(r"(chat-\\d+)", "chat-17")
+            match = re.match("chat-17", "chat-17")
             wrapped(None, match, {})
 
         threads = [threading.Thread(target=invoke) for _ in range(2)]
