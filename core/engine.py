@@ -466,23 +466,10 @@ def start_document_analysis(doc_id, project_id):
     return ANALYZER.start(doc_id, project_id)
 
 
-@route("GET", "/")
-def _(h, m, qs):
-    b = load_html().encode(); h.send_response(200); h.send_header("Content-Type", "text/html; charset=utf-8"); h.send_header("Content-Length", str(len(b)))
-    h.send_header("Cache-Control", "no-cache"); h.send_header("X-Content-Type-Options", "nosniff"); h.end_headers(); h.wfile.write(b)
+from core.http_routes import register_static_routes  # noqa: E402
 
-@route("GET", "/favicon.ico")
-def _(h, m, qs):
-    h.send_response(204); h.send_header("Content-Length", "0"); h.end_headers()
+register_static_routes(ROUTES, load_html=load_html, web_root=os.path.join(BASE, "web"))
 
-@route("GET", r"/static/(app\.js|md\.js|style\.css)")
-def _(h, m, qs):
-    asset = m[1]
-    path = os.path.join(BASE, "web", "static", asset)
-    with open(path, "rb") as f: b = f.read()
-    ctype = "application/javascript; charset=utf-8" if asset.endswith(".js") else "text/css; charset=utf-8"
-    h.send_response(200); h.send_header("Content-Type", ctype); h.send_header("Content-Length", str(len(b)))
-    h.send_header("Cache-Control", "no-cache"); h.send_header("X-Content-Type-Options", "nosniff"); h.end_headers(); h.wfile.write(b)
 
 @route("GET", "/api/settings")
 def _(h, m, qs): h.js({"s": S, "def": DEF})
