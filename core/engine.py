@@ -482,7 +482,8 @@ def start_document_analysis(doc_id, project_id):
     return ANALYZER.start(doc_id, project_id)
 
 
-from core.http_routes import (register_settings_routes, register_static_routes,\n                              register_project_chat_routes)  # noqa: E402
+from core.http_routes import (register_settings_routes, register_static_routes,
+                              register_project_chat_routes)  # noqa: E402
 
 register_settings_routes(ROUTES, service=SETTINGS_UPDATE_SERVICE)
 register_project_chat_routes(
