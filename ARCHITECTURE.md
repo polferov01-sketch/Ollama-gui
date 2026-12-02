@@ -24,7 +24,8 @@ Ollama-gui/
 │   └── knowledge/
 │       ├── __init__.py
 │       ├── search_engine.py
-│       ├── search_contracts.py
+│       ├── sqlite_retriever.py
+│       ├── models.py
 │       └── reranker.py
 ├── web/
 │   ├── templates/
@@ -60,7 +61,9 @@ Ollama-gui/
 | `core/textutil.py` | Общие функции обработки текста. |
 | `core/abbyy.py` | Интеграция с ABBYY FineReader. |
 | `core/knowledge/__init__.py` | Публичный экспорт компонентов подсистемы знаний. |
-| `core/knowledge/search_engine.py` | Гибридный поиск, индекс и оркестрация поиска. |
+| `core/knowledge/search_engine.py` | Контракт сервиса поиска и оркестрация повторного ранжирования. |
+| `core/knowledge/sqlite_retriever.py` | SQLite retrieval: кэш векторного индекса, FTS5 BM25, якоря и поиск технических обозначений. |
+| `core/knowledge/models.py` | Контракты запроса, результатов поиска и диагностических данных. |
 | `core/knowledge/search_contracts.py` | Структуры запросов, результатов поиска и диагностических данных. |
 | `core/knowledge/reranker.py` | Локальная модель cross-encoder для повторного ранжирования результатов. |
 | `web/templates/index.html` | HTML-шаблон пользовательского интерфейса. |
