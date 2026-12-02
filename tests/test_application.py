@@ -50,7 +50,9 @@ class ApplicationTests(unittest.TestCase):
         engine.acquire_single_instance.return_value = lock
         runtime = Mock()
         runtime.settings_store.migrate = Mock()
+        runtime.settings_store.defaults = {"embed_model": "test-embed"}
         runtime.database.backup = Mock()
+        runtime.database.query.return_value = [{"id": 17}, {"id": 18}]
         runtime.initialize_database.return_value = True
         runtime.document_processor.jobs = engine.JOBS
         runtime.document_processor.worker = engine.worker
@@ -60,7 +62,7 @@ class ApplicationTests(unittest.TestCase):
         engine.APP_VERSION = "test"
         engine.np = object()
         engine.HAS_PIL = True
-        engine.q.return_value = [{"id": 17}, {"id": 18}]
+        engine.q.return_value = [{"id": 900}]
         engine.JOBS = Mock()
         engine.worker = Mock()
         engine.index.return_value = {"ids": [1, 2]}
@@ -99,7 +101,7 @@ class ApplicationTests(unittest.TestCase):
             extract_identifiers=engine._extract_identifiers,
             make_doc_summary=engine.make_doc_summary,
             compact_sources=engine.compact_sources,
-            default_embed_model=engine.DEF["embed_model"],
+            default_embed_model=runtime.settings_store.defaults["embed_model"],
         )
         self.assertLess(
             engine.mock_calls.index(call.prepare_runtime()),
@@ -119,9 +121,13 @@ class ApplicationTests(unittest.TestCase):
                 extract_identifiers=engine._extract_identifiers,
                 make_doc_summary=engine.make_doc_summary,
                 compact_sources=engine.compact_sources,
-                default_embed_model=engine.DEF["embed_model"],
+                default_embed_model=runtime.settings_store.defaults["embed_model"],
             )),
         )
+        runtime.database.query.assert_called_once_with(
+            "SELECT id FROM documents WHERE status IN ('queued','processing')"
+        )
+        engine.q.assert_not_called()
         self.assertEqual([call.args[0] for call in runtime.document_processor.jobs.put.call_args_list], [17, 18])
         self.assertEqual([thread.name for thread in threads], ["document-worker", "index-prewarm"])
         self.assertTrue(all(thread.daemon and thread.started and thread.joined for thread in threads))

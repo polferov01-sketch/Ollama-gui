@@ -56,7 +56,7 @@ class Application:
                 extract_identifiers=engine._extract_identifiers,
                 make_doc_summary=engine.make_doc_summary,
                 compact_sources=engine.compact_sources,
-                default_embed_model=engine.DEF["embed_model"],
+                default_embed_model=runtime.settings_store.defaults["embed_model"],
             )
             logging.info("Запуск локального GUI %s", engine.APP_VERSION)
 
@@ -65,7 +65,9 @@ class Application:
             if not engine.HAS_PIL:
                 print("ВНИМАНИЕ: не установлен Pillow — предобработка сканов для OCR отключена. pip install Pillow")
 
-            for row in engine.q("SELECT id FROM documents WHERE status IN ('queued','processing')"):
+            for row in runtime.database.query(
+                "SELECT id FROM documents WHERE status IN ('queued','processing')"
+            ):
                 runtime.document_processor.jobs.put(row["id"])
 
             worker_thread = self._start_thread(
