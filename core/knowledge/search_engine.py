@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Оркестрационный фасад Knowledge Engine над retrieval и reranking."""
+"""Оркестрация поиска знаний и переоценки найденных фрагментов."""
 import time
 from dataclasses import replace
 from typing import Callable
@@ -8,7 +8,7 @@ from .models import SearchDiagnostics, SearchHit, SearchRequest, SearchResponse
 from .reranker import LocalCrossEncoderReranker
 
 
-class KnowledgeService:
+class KnowledgeEngine:
     """Единая точка входа для поиска знаний и переоценки кандидатов."""
 
     def __init__(self, retriever: Callable, reranker=None):
@@ -51,7 +51,7 @@ class KnowledgeService:
         return self._reranker.status(model_name=model_name, enabled=enabled, requested_device=device)
 
     def reranker_selftest(self, model_name="BAAI/bge-reranker-v2-m3", device="auto"):
-        """Реальная проверка модели на паре «релевантный/нерелевантный фрагмент» (загружает веса при необходимости)."""
+        """Проверяет модель на паре релевантный/нерелевантный фрагмент."""
         return self._reranker.selftest(model_name=model_name, device=device)
 
     def rerank(self, response: SearchResponse, query: str, texts_by_chunk: dict,
@@ -96,3 +96,7 @@ class KnowledgeService:
         response.diagnostics.details["device"] = self._reranker.device or ""
         response.diagnostics.details["dtype"] = self._reranker.dtype or ""
         return response
+
+
+# Внутренний адаптер для совместимости с прежним импортом до обновления вызывающего кода.
+KnowledgeService = KnowledgeEngine

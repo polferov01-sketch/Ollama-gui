@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Knowledge Engine: поиск, ранжирование и подготовка контекста."""
+"""Подсистема поиска знаний и ранжирования."""
 from .models import SearchDiagnostics, SearchHit, SearchRequest, SearchResponse
 from .reranker import LocalCrossEncoderReranker
-from .service import KnowledgeService
+from .search_engine import KnowledgeEngine, KnowledgeService
 
 __all__ = [
+    "KnowledgeEngine",
     "KnowledgeService",
     "LocalCrossEncoderReranker",
     "SearchDiagnostics",
