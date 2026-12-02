@@ -43,6 +43,14 @@ class ApplicationTests(unittest.TestCase):
     def make_engine(self, lock=True):
         engine = Mock()
         engine.acquire_single_instance.return_value = lock
+        runtime = Mock()
+        runtime.settings_store.migrate = Mock()
+        runtime.database.backup = Mock()
+        runtime.initialize_database.return_value = True
+        runtime.document_processor.jobs = engine.JOBS
+        runtime.document_processor.worker = engine.worker
+        engine.create_runtime_context.return_value = runtime
+        engine.attach_mock(runtime, "runtime")
         engine.APP_VERSION = "test"
         engine.np = object()
         engine.HAS_PIL = True
@@ -76,22 +84,37 @@ class ApplicationTests(unittest.TestCase):
         ).run()
 
         engine.prepare_runtime.assert_called_once_with()
-        engine.migrate_settings.assert_called_once_with()
-        engine._backup_db.assert_called_once_with()
-        engine.init_db.assert_called_once_with()
+        runtime = engine.create_runtime_context.return_value
+        runtime.settings_store.migrate.assert_called_once_with()
+        runtime.database.backup.assert_called_once_with()
+        runtime.initialize_database.assert_called_once_with(
+            extract_identifiers=engine._extract_identifiers,
+            make_doc_summary=engine.make_doc_summary,
+            compact_sources=engine.compact_sources,
+            default_embed_model=engine.DEF["embed_model"],
+        )
         self.assertLess(
             engine.mock_calls.index(call.prepare_runtime()),
             engine.mock_calls.index(call.acquire_single_instance()),
         )
         self.assertLess(
             engine.mock_calls.index(call.acquire_single_instance()),
-            engine.mock_calls.index(call.migrate_settings()),
+            engine.mock_calls.index(call.runtime.settings_store.migrate()),
         )
         self.assertLess(
-            engine.mock_calls.index(call.migrate_settings()),
-            engine.mock_calls.index(call._backup_db()),
+            runtime.mock_calls.index(call.settings_store.migrate()),
+            runtime.mock_calls.index(call.database.backup()),
         )
-        self.assertEqual([call.args[0] for call in engine.JOBS.put.call_args_list], [17, 18])
+        self.assertLess(
+            runtime.mock_calls.index(call.database.backup()),
+            runtime.mock_calls.index(call.initialize_database(
+                extract_identifiers=engine._extract_identifiers,
+                make_doc_summary=engine.make_doc_summary,
+                compact_sources=engine.compact_sources,
+                default_embed_model=engine.DEF["embed_model"],
+            )),
+        )
+        self.assertEqual([call.args[0] for call in runtime.document_processor.jobs.put.call_args_list], [17, 18])
         self.assertEqual([thread.name for thread in threads], ["document-worker", "index-prewarm"])
         self.assertTrue(all(thread.daemon and thread.started for thread in threads))
         engine.make_server.return_value[0].serve_forever
@@ -105,9 +128,10 @@ class ApplicationTests(unittest.TestCase):
         engine = self.make_engine(lock=False)
         with self.assertRaises(SystemExit):
             Application(engine, thread_factory=FakeThread, timer_factory=FakeTimer).run()
-        engine.migrate_settings.assert_not_called()
-        engine._backup_db.assert_not_called()
-        engine.init_db.assert_not_called()
+        runtime = engine.create_runtime_context.return_value
+        runtime.settings_store.migrate.assert_not_called()
+        runtime.database.backup.assert_not_called()
+        runtime.initialize_database.assert_not_called()
         engine.release_single_instance.assert_not_called()
 
     def test_server_creation_failure_releases_single_instance_lock(self):

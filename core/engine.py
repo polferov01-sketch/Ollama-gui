@@ -851,6 +851,27 @@ ANALYZER = DocumentAnalyzer(
 ANALYSIS_LOCK = ANALYZER.lock
 ANALYSIS_ACTIVE = ANALYZER.active
 
+from core.runtime import RuntimeContext  # noqa: E402
+
+# Единый контекст ссылается на уже созданные объекты движка.
+RUNTIME = RuntimeContext(
+    settings_store=SETTINGS,
+    settings=S,
+    database=DATABASE,
+    ollama_client=OLLAMA_CLIENT,
+    knowledge_service=KNOWLEDGE,
+    document_extractor=EXTRACTOR,
+    document_processor=PROCESSOR,
+    chat_context_builder=CHAT_CONTEXT,
+    answer_verifier=ANSWER_VERIFIER,
+    document_analyzer=ANALYZER,
+)
+
+
+def create_runtime_context():
+    """Возвращает единый контекст без создания дублирующих объектов."""
+    return RUNTIME
+
 def _analysis_update(run_id, **fields):
     return ANALYZER.update(run_id, **fields)
 

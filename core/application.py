@@ -32,6 +32,7 @@ class Application:
 
     def run(self):
         engine = self.engine
+        runtime = engine.create_runtime_context()
         server = None
         browser_timer = None
         lock_acquired = False
@@ -46,9 +47,14 @@ class Application:
             lock_acquired = True
 
             # Миграции settings.json не выполняются конкурентно двумя процессами.
-            engine.migrate_settings()
-            engine._backup_db()
-            engine.init_db()
+            runtime.settings_store.migrate()
+            runtime.database.backup()
+            engine.HAS_FTS5 = runtime.initialize_database(
+                extract_identifiers=engine._extract_identifiers,
+                make_doc_summary=engine.make_doc_summary,
+                compact_sources=engine.compact_sources,
+                default_embed_model=engine.DEF["embed_model"],
+            )
             logging.info("Запуск локального GUI %s", engine.APP_VERSION)
 
             if engine.np is None:
@@ -57,9 +63,9 @@ class Application:
                 print("ВНИМАНИЕ: не установлен Pillow — предобработка сканов для OCR отключена. pip install Pillow")
 
             for row in engine.q("SELECT id FROM documents WHERE status IN ('queued','processing')"):
-                engine.JOBS.put(row["id"])
+                runtime.document_processor.jobs.put(row["id"])
 
-            self._start_thread(engine.worker, name="document-worker")
+            self._start_thread(runtime.document_processor.worker, name="document-worker")
 
             def prewarm_index():
                 # Первая полная сборка индекса выполняется в фоне при старте.
