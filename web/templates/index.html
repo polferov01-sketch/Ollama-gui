@@ -16,6 +16,11 @@
   <div id="chats" role="list"></div>
   <div id="st" aria-live="polite"></div>
   <button id="bset">Настройки модели</button>
+  <div class="diag-controls">
+   <label class="inl"><input type="checkbox" id="diagToggle"><span>Подробная диагностика</span></label>
+   <small class="dim">Собираются тексты запросов, контекст RAG и этапы обработки.</small>
+   <button id="diagExport" type="button">Скачать диагностический ZIP</button>
+  </div>
  </aside>
  <main>
   <header>
