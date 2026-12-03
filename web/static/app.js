@@ -286,6 +286,21 @@ async function newChat() {
 $("#newchat").onclick = guard(newChat);
 $("#export").onclick = () => { if (cur) location.href = `/api/chats/${cur}/export?format=md`; };
 $("#exporttxt").onclick = () => { if (cur) location.href = `/api/chats/${cur}/export?format=txt`; };
+$("#diagToggle").onchange = guard(async e => {
+  try {
+    const result = await api("diagnostics", "POST", { enabled: !!e.target.checked });
+    e.target.checked = !!result.enabled;
+    toast(result.enabled ? "Подробная диагностика включена" : "Подробная диагностика выключена");
+  } catch (error) {
+    e.target.checked = !e.target.checked;
+    toast("Не удалось изменить режим диагностики: " + error.message, "err");
+  }
+});
+$("#diagExport").onclick = () => {
+  if (!confirm("Архив содержит исходные документы, снимок базы знаний, распознанные тексты, сообщения и настройки. Проверьте его перед отправкой. Сформировать архив?")) return;
+  location.href = "/api/diagnostics/export";
+};
+api("diagnostics").then(state => { $("#diagToggle").checked = !!state.enabled; }).catch(() => {});
 $("#bside").onclick = e => { e.stopPropagation(); $("#side").classList.toggle("show"); };
 $("main").addEventListener("click", () => $("#side").classList.remove("show"));
 
