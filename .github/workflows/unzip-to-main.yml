@@ -1,0 +1,166 @@
+name: Unzip project archive to release branch
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive_path:
+        description: "Path to ZIP in the selected source branch"
+        required: true
+        default: "incoming/Ollama-gui.zip"
+        type: string
+      target_branch:
+        description: "Branch that receives the extracted project"
+        required: true
+        default: "release/archive-2026-12-03"
+        type: string
+  push:
+    branches:
+      - upload/archive-input-2026-12-03
+    paths:
+      - "incoming/*.zip"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: unzip-project-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  extract:
+    name: Validate and extract ZIP
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine archive and destination
+        id: settings
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ARCHIVE: ${{ inputs.archive_path }}
+          INPUT_TARGET: ${{ inputs.target_branch }}
+          PUSH_BRANCH: ${{ github.ref_name }}
+        run: |
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            echo "archive_path=incoming/Ollama-gui.zip" >> "$GITHUB_OUTPUT"
+            echo "target_branch=release/archive-2026-12-03" >> "$GITHUB_OUTPUT"
+          else
+            echo "archive_path=$INPUT_ARCHIVE" >> "$GITHUB_OUTPUT"
+            echo "target_branch=$INPUT_TARGET" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout destination branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.settings.outputs.target_branch }}
+          path: target
+          fetch-depth: 0
+
+      - name: Checkout source branch with ZIP
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          path: source
+          persist-credentials: false
+
+      - name: Validate and safely extract archive
+        shell: bash
+        env:
+          ARCHIVE_PATH: ${{ steps.settings.outputs.archive_path }}
+        run: |
+          python - <<'PY'
+          import os
+          import shutil
+          import stat
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          source = Path("source") / os.environ["ARCHIVE_PATH"]
+          output = Path("extracted")
+          if not source.is_file():
+              raise SystemExit(f"ZIP archive not found: {source}")
+          if not zipfile.is_zipfile(source):
+              raise SystemExit("Input file is not a valid ZIP archive")
+
+          output.mkdir()
+          with zipfile.ZipFile(source) as archive:
+              infos = archive.infolist()
+              files = [item for item in infos if not item.is_dir()]
+              if not files:
+                  raise SystemExit("ZIP archive contains no files")
+              if len(files) > 20000:
+                  raise SystemExit("Archive contains too many files (limit: 20000)")
+              total_size = sum(item.file_size for item in files)
+              if total_size > 1024 * 1024 * 1024:
+                  raise SystemExit("Uncompressed archive exceeds 1 GiB limit")
+
+              normalized = []
+              seen = set()
+              for item in files:
+                  raw = item.filename.replace("\\", "/")
+                  path = PurePosixPath(raw)
+                  mode = (item.external_attr >> 16) & 0xFFFF
+                  if path.is_absolute() or not path.parts or ".." in path.parts:
+                      raise SystemExit(f"Unsafe archive path: {item.filename}")
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"Symbolic links are not allowed: {item.filename}")
+                  if any(part in ("", ".") for part in path.parts):
+                      raise SystemExit(f"Invalid archive path: {item.filename}")
+                  if path.parts[0] == ".git":
+                      raise SystemExit("Archive must not contain .git metadata")
+                  key = path.as_posix()
+                  if key in seen:
+                      raise SystemExit(f"Duplicate archive path: {key}")
+                  seen.add(key)
+                  normalized.append((item, path))
+
+              # Remove a single common wrapper directory, if the ZIP has one.
+              first_parts = {path.parts[0] for _, path in normalized}
+              strip_root = (
+                  len(first_parts) == 1
+                  and all(len(path.parts) > 1 for _, path in normalized)
+              )
+              for item, path in normalized:
+                  relative = Path(* (path.parts[1:] if strip_root else path.parts))
+                  destination = output / relative
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  with archive.open(item) as src, destination.open("xb") as dst:
+                      shutil.copyfileobj(src, dst)
+
+          required = [
+              output / "app.py",
+              output / "core" / "application.py",
+              output / "ARCHITECTURE.md",
+              output / "tests",
+          ]
+          missing = [str(path.relative_to(output)) for path in required if not path.exists()]
+          if missing:
+              raise SystemExit("Archive does not look like the expected Ollama GUI project; missing: " + ", ".join(missing))
+          print(f"Validated {len(files)} files; extracted {total_size} bytes.")
+          PY
+
+      - name: Replace destination branch contents and commit
+        shell: bash
+        env:
+          TARGET_BRANCH: ${{ steps.settings.outputs.target_branch }}
+        run: |
+          set -euo pipefail
+          find target -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf -- {} +
+          cp -a extracted/. target/
+          git -C target config user.name "github-actions[bot]"
+          git -C target config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C target add --all
+          if git -C target diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git -C target commit -m "Import validated Ollama GUI archive"
+          git -C target push origin "HEAD:refs/heads/$TARGET_BRANCH"
+
+      - name: Verify destination branch
+        env:
+          TARGET_BRANCH: ${{ steps.settings.outputs.target_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/contents/ARCHITECTURE.md?ref=$TARGET_BRANCH" --silent
+          gh api "repos/${GITHUB_REPOSITORY}/contents/core/application.py?ref=$TARGET_BRANCH" --silent
+          echo "Destination branch contains the expected project files."
