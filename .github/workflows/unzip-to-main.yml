@@ -19,6 +19,7 @@ on:
     paths:
       - "incoming/*.zip"
       - "incoming/RETRY"
+      - "incoming/RETRY-2"
 
 permissions:
   contents: write
