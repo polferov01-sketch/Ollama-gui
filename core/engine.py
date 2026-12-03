@@ -54,6 +54,8 @@ MAX_EXTRACTED_CHARS = 60_000_000
 MAX_DOCX_UNPACKED = 250 * 1024 * 1024
 MAX_XLSX_CELLS = 600_000
 LOGF = os.path.join(DATA, "app.log")
+from core.diagnostics import DiagnosticManager  # noqa: E402
+DIAGNOSTICS = DiagnosticManager(DATA, DB, LOGF)
 from core.application import prepare_runtime as _prepare_runtime, SingleInstanceLock  # noqa: E402
 # Файловые ресурсы создаются только при явном запуске приложения (core.application.prepare_runtime).
 
@@ -189,7 +191,8 @@ PROCESSOR = DocumentProcessor(settings=S, data_dir=DATA, database=DATABASE, quer
     has_fts5=lambda: DATABASE.has_fts5, extract=extract, auto_title=auto_title, embed=embed, nrm=nrm,
     split_rich=split_rich, pages_from_fulltext=pages_from_fulltext, make_doc_summary=make_doc_summary,
     extract_identifiers=_extract_identifiers, bump=bump, cancelled=Cancelled,
-    max_extracted_chars=MAX_EXTRACTED_CHARS, max_chunk=MAX_CHUNK, state_lock=_STATE_LOCK)
+    max_extracted_chars=MAX_EXTRACTED_CHARS, max_chunk=MAX_CHUNK, state_lock=_STATE_LOCK,
+    diagnostics=DIAGNOSTICS)
 JOBS = PROCESSOR.jobs
 _DOC_LOCKS = PROCESSOR.document_locks
 _DOC_LOCKS_GUARD = PROCESSOR.document_locks_guard
@@ -357,7 +360,10 @@ def start_document_analysis(doc_id, project_id):
 
 
 from core.http_routes import (register_settings_routes, register_static_routes,
-                              register_project_chat_routes, register_document_read_routes)  # noqa: E402
+                              register_project_chat_routes, register_document_read_routes,
+                              register_diagnostics_routes)  # noqa: E402
+
+register_diagnostics_routes(ROUTES, diagnostics=DIAGNOSTICS)
 
 register_settings_routes(ROUTES, service=SETTINGS_UPDATE_SERVICE)
 register_project_chat_routes(
@@ -374,6 +380,7 @@ CHAT_SERVICE = ChatService(
     query=q, database=DATABASE, context_builder=CHAT_CONTEXT, calibration=CALIBRATION, oll=oll,
     acquire_ollama=lambda: _acquire_ollama(False), release_ollama=OLLAMA_LOCK.release,
     verification=ANSWER_VERIFICATION, client_gone=ClientGone, logger=logging,
+    diagnostics=DIAGNOSTICS,
 )
 
 from core.http_routes import (  # noqa: E402
