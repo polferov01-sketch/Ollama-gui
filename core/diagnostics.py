@@ -2,7 +2,6 @@
 import json
 import logging
 import os
-import shutil
 import sqlite3
 import threading
 import time
@@ -103,7 +102,7 @@ class DiagnosticManager:
                         for name in sorted(names):
                             path = os.path.join(root, name)
                             if os.path.isfile(path) and not os.path.islink(path):
-                                archive.write(path, os.path.join("data/files", os.path.relpath(path, files_dir)))
+                                archive.write(path, "data/files/" + os.path.relpath(path, files_dir).replace(os.sep, "/"))
                 if events_path and os.path.isfile(events_path):
                     archive.write(events_path, "diagnostics/" + os.path.basename(events_path))
             return archive_path
