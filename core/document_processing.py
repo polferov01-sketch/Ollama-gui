@@ -45,7 +45,7 @@ class DocumentProcessor:
     def __init__(self, settings, data_dir, database, query, has_fts5,
                  extract, auto_title, embed, nrm, split_rich, pages_from_fulltext,
                  make_doc_summary, extract_identifiers, bump, cancelled,
-                 max_extracted_chars, max_chunk=4000, state_lock=None):
+                 max_extracted_chars, max_chunk=4000, state_lock=None, diagnostics=None):
         self.settings = settings
         self.data_dir = data_dir
         self.database = database
@@ -63,6 +63,7 @@ class DocumentProcessor:
         self.cancelled = cancelled
         self.max_extracted_chars = max_extracted_chars
         self.max_chunk = max_chunk
+        self.diagnostics = diagnostics
         # Короткие критические секции: проверка дубликатов + вставка, постановка в очередь (общий с SettingsUpdateService).
         self.state_lock = state_lock or threading.RLock()
         self.jobs = queue.Queue()
@@ -238,6 +239,8 @@ class DocumentProcessor:
         if not rows:
             return
         document = rows[0]
+        if self.diagnostics is not None:
+            self.diagnostics.record("document.processing_started", document_id=doc_id, name=document.get("name"), extension=document.get("ext"), original_path=document.get("orig"))
         saved = None
         if doc_id in self.rechunk_docs and document["status"] == "ready":
             row = self.query("SELECT fulltext,pages,ocr_pages FROM documents WHERE id=?", (doc_id,))[0]
@@ -250,6 +253,8 @@ class DocumentProcessor:
 
         def progress(message):
             self.check_cancel(doc_id)
+            if self.diagnostics is not None:
+                self.diagnostics.record("document.progress", document_id=doc_id, name=name if 'name' in locals() else document.get("name"), progress=message)
             if saved is not None:
                 self.query("UPDATE documents SET progress=? WHERE id=?", (message, doc_id))
             else:
@@ -385,6 +390,8 @@ class DocumentProcessor:
                 finally:
                     self.bump(doc_id)
             except Exception as error:
+                if self.diagnostics is not None:
+                    self.diagnostics.record("document.processing_error", document_id=doc_id, error=str(error))
                 logging.exception("Ошибка обработки документа %s", doc_id)
                 try:
                     status_rows = self.query("SELECT status FROM documents WHERE id=?", (doc_id,))
