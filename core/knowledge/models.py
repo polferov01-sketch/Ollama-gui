@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Контракты Knowledge Engine. Не зависят от SQLite, Ollama или UI."""
 from dataclasses import dataclass, field
-from typing import Any, FrozenSet, Mapping, Optional, Tuple
+from typing import FrozenSet, Mapping, Optional, Tuple
 
 
 @dataclass(frozen=True)

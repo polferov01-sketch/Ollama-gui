@@ -56,6 +56,34 @@ class Database:
         finally:
             connection.close()
 
+    def set_chat_documents(self, chat_id, project_id, doc_ids):
+        """Атомарно заменяет набор документов чата (режим поиска «только отмеченные»).
+        Идентификаторы, которых нет среди документов проекта (например, уже удалённых), отбрасываются.
+        Возвращает отсортированный список фактически сохранённых идентификаторов."""
+        ids = sorted({int(i) for i in doc_ids})
+        connection = self.connect(timeout=60, foreign_keys=True, busy_timeout_ms=60000)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            valid = []
+            for start in range(0, len(ids), 500):
+                part = ids[start:start + 500]
+                valid += [
+                    row[0] for row in connection.execute(
+                        "SELECT id FROM documents WHERE project_id=? AND id IN (%s)" % ",".join("?" * len(part)),
+                        [project_id] + part,
+                    )
+                ]
+            valid.sort()
+            connection.execute("DELETE FROM chat_docs WHERE chat_id=?", (chat_id,))
+            connection.executemany("INSERT INTO chat_docs VALUES(?,?)", [(chat_id, i) for i in valid])
+            connection.commit()
+            return valid
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
     def meta_get(self, key, default=""):
         rows = self.query("SELECT value FROM app_meta WHERE key=?", (key,))
         return rows[0]["value"] if rows else default
@@ -66,6 +94,18 @@ class Database:
             (key, str(value)),
             True,
         )
+
+    def default_project_id(self):
+        r = self.query("SELECT id FROM projects WHERE name='По умолчанию' ORDER BY id LIMIT 1")
+        if not r: raise RuntimeError("Не найден проект «По умолчанию»")
+        return int(r[0]["id"])
+
+    def active_project_id(self):
+        try:
+            pid = int(self.meta_get("active_project_id", self.default_project_id()))
+            if self.query("SELECT id FROM projects WHERE id=?", (pid,)): return pid
+        except Exception: pass
+        pid = self.default_project_id(); self.meta_set("active_project_id", pid); return pid
 
     def initialize(
         self,

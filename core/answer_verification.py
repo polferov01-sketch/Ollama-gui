@@ -206,6 +206,15 @@ class AnswerVerificationManager:
         with self.lock:
             return int(message_id) in self.active
 
+    def fix_stats(self, message_id, raw):
+        """Разбирает stats сообщения; «висящая» проверка (приложение перезапускали) помечается как прерванная."""
+        try: st = json.loads(raw) if raw else {}
+        except Exception: st = {}
+        if st.get("verifying") and not self.is_active(message_id):
+            st.pop("verifying", None)
+            st["verification"] = {"status": "not_checked", "summary": "Проверка была прервана (перезапуск приложения).", "claims": []}
+        return st
+
     def _forget(self, message_id, thread=None):
         message_id = int(message_id)
         with self.lock:

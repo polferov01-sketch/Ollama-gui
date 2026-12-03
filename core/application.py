@@ -5,8 +5,57 @@
 точек входа и упростить проверку последовательности запуска.
 """
 import logging
+import os
 import threading
 import webbrowser
+from logging.handlers import RotatingFileHandler
+
+
+_LOG_HANDLER = None
+
+
+def prepare_runtime(data_dir, log_file):
+    """Готовит каталог данных и файловое логирование; безопасно вызывать повторно.
+    Вызывается явно при запуске, а не при импорте модулей."""
+    global _LOG_HANDLER
+    os.makedirs(os.path.join(data_dir, "files"), exist_ok=True)
+    if _LOG_HANDLER is None:
+        handler = RotatingFileHandler(
+            log_file, maxBytes=2_000_000, backupCount=3, encoding="utf-8"
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        logging.basicConfig(level=logging.INFO, handlers=[handler])
+        _LOG_HANDLER = handler
+
+
+class SingleInstanceLock:
+    """Защита от второго экземпляра: два процесса на одной БД запускали бы по воркеру и портили очередь."""
+
+    def __init__(self, path):
+        self.path = path
+        self._fh = None
+
+    def acquire(self):
+        fh = open(self.path, "a+")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0); msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close(); return False
+        self._fh = fh
+        return True
+
+    def release(self):
+        """Освобождает межпроцессную блокировку после завершения сервера."""
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            finally:
+                self._fh = None
 
 
 class Application:

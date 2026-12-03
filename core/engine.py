@@ -23,27 +23,22 @@
  v5 — см. CHANGELOG в README.md (очередь Ollama с приоритетом чата, отмена обработки документов,
       сохранение прерванных ответов, фоновая проверка ответа, поиск по проекту, переписанный интерфейс).
 """
-import shutil, os, re, json, math, time, queue, sqlite3, hashlib, zipfile, tempfile, subprocess, threading, webbrowser, logging, ipaddress, datetime
-import xml.etree.ElementTree as ET
-from array import array
-from http.server import ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+import os, subprocess, threading, logging
 try: import numpy as np
 except ImportError: np = None
 try: import fitz  # PyMuPDF
 except ImportError: fitz = None
 try: import openpyxl
 except ImportError: openpyxl = None
-from itertools import zip_longest
 import importlib.util
 HAS_PIL = importlib.util.find_spec("PIL") is not None
 
 from core import abbyy  # noqa: E402
 from core.knowledge import KnowledgeService, SQLiteHybridRetriever  # noqa: E402
 from core.textutil import (  # noqa: E402  (чистые функции вынесены в отдельный модуль)
-    _strip_think, _STOP, _RU_SUFFIX, _stem, _terms, _extract_anchors, _anchor_is_strong, _IDENTIFIER_RE, _normalize_identifier,
-    _extract_identifiers, _query_identifiers, _hf_sig, _is_broken_text_layer, merge_ocr_text, _LIST_OR_HDR_LINE, _is_heading,
-    _clean_text, _split_table_block, split_rich, pages_from_fulltext, split, make_doc_summary, tesseract_tsv_paragraphs, choose_abbyy_text, _merge_texts, _merge_adjacent_chunks, _json_object_from_text,
+    _strip_think, _STOP, _stem, _terms, _extract_anchors, _anchor_is_strong,
+    _extract_identifiers, _query_identifiers, split_rich, pages_from_fulltext, make_doc_summary,
+    _json_object_from_text, compact_sources, normalize_vector,
 )
 
 APP_VERSION = "v5.9"
@@ -58,24 +53,14 @@ MAX_JSON_BYTES = 2 * 1024 * 1024
 MAX_EXTRACTED_CHARS = 60_000_000
 MAX_DOCX_UNPACKED = 250 * 1024 * 1024
 MAX_XLSX_CELLS = 600_000
-from concurrent.futures import ThreadPoolExecutor
 LOGF = os.path.join(DATA, "app.log")
-from logging.handlers import RotatingFileHandler
-# Файловые ресурсы создаются только при явном запуске приложения.
-_LOG_HANDLER = None
+from core.application import prepare_runtime as _prepare_runtime, SingleInstanceLock  # noqa: E402
+# Файловые ресурсы создаются только при явном запуске приложения (core.application.prepare_runtime).
 
 
 def prepare_runtime():
     """Готовит каталог данных и файловое логирование; безопасно вызывать повторно."""
-    global _LOG_HANDLER
-    os.makedirs(os.path.join(DATA, "files"), exist_ok=True)
-    if _LOG_HANDLER is None:
-        handler = RotatingFileHandler(
-            LOGF, maxBytes=2_000_000, backupCount=3, encoding="utf-8"
-        )
-        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-        logging.basicConfig(level=logging.INFO, handlers=[handler])
-        _LOG_HANDLER = handler
+    _prepare_runtime(DATA, LOGF)
 
 
 def migrate_settings():
@@ -137,20 +122,12 @@ def embed(texts, model=None, keep_alive=None, background=False):
     )
 
 def default_project_id():
-    r = q("SELECT id FROM projects WHERE name='По умолчанию' ORDER BY id LIMIT 1")
-    if not r: raise RuntimeError("Не найден проект «По умолчанию»")
-    return int(r[0]["id"])
+    return DATABASE.default_project_id()
 
 def active_project_id():
-    try:
-        pid = int(meta_get("active_project_id", default_project_id()))
-        if q("SELECT id FROM projects WHERE id=?", (pid,)): return pid
-    except Exception: pass
-    pid = default_project_id(); meta_set("active_project_id", pid); return pid
+    return DATABASE.active_project_id()
 
-def nrm(v):
-    n = math.sqrt(sum(x * x for x in v)) or 1.0
-    return [x / n for x in v]
+nrm = normalize_vector
 
 # ───────────────────────── Векторный и лексический поиск (FTS5 BM25 + Anchors) ─────────────────────────
 RETRIEVER = SQLiteHybridRetriever(
@@ -199,36 +176,20 @@ def extract(p, ext, pr):
     return EXTRACTOR.extract(p, ext, pr)
 
 # ───────────────────────── Фоновая обработка документов ─────────────────────────
-from core.document_processing import DocumentProcessor  # noqa: E402
+from core.document_processing import DocumentProcessor, auto_title as _auto_title  # noqa: E402
 
 def auto_title(raw, ext):
-    """Название по содержимому: сначала через модель чата, при сбое — первая осмысленная строка."""
-    text = re.sub(r"\s+", " ", raw).strip()[:2000]; t = ""
-    if text:
-        try:
-            pl = {"model": S["chat_model"], "stream": False, "think": False, "keep_alive": S["keep_alive"],
-                  "options": {"temperature": 0.2, "num_predict": 48, "num_ctx": int(S["num_ctx"])},  # num_ctx как у чата: иначе Ollama перезагружает модель
-                  "messages": [{"role": "user", "content": "Придумай короткое название документа (3–8 слов, без кавычек и расширения файла) "
-                                "по началу его текста. Ответь только названием.\n\nТЕКСТ:\n" + text}]}
-            try: r = oll("/api/chat", pl, 180, background=True)
-            except RuntimeError as e:
-                if "think" not in str(e): raise
-                pl.pop("think"); r = oll("/api/chat", pl, 180, background=True)
-            with r: t = json.loads(r.read())["message"]["content"]
-        except Exception: t = ""
-    t = _strip_think(t)
-    if len(t) < 3: t = next((l.strip() for l in raw.split("\n") if len(re.findall(r"\w", l)) >= 8), "")
-    t = next((l for l in t.split("\n") if l.strip()), "")
-    t = re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|«»]+', "", t)).strip(" .-—#*")[:90].strip()
-    return t + ext if len(t) >= 3 else ""
+    """Совместимый адаптер; реализация находится в core.document_processing."""
+    return _auto_title(raw, ext, settings=S, oll=oll, strip_think=_strip_think)
 
 
 MAX_CHUNK = 4000
+_STATE_LOCK = threading.RLock()   # общая короткая секция: дубликаты при загрузке, постановка в очередь, смена настроек
 PROCESSOR = DocumentProcessor(settings=S, data_dir=DATA, database=DATABASE, query=q,
     has_fts5=lambda: DATABASE.has_fts5, extract=extract, auto_title=auto_title, embed=embed, nrm=nrm,
     split_rich=split_rich, pages_from_fulltext=pages_from_fulltext, make_doc_summary=make_doc_summary,
     extract_identifiers=_extract_identifiers, bump=bump, cancelled=Cancelled,
-    max_extracted_chars=MAX_EXTRACTED_CHARS, max_chunk=MAX_CHUNK)
+    max_extracted_chars=MAX_EXTRACTED_CHARS, max_chunk=MAX_CHUNK, state_lock=_STATE_LOCK)
 JOBS = PROCESSOR.jobs
 _DOC_LOCKS = PROCESSOR.document_locks
 _DOC_LOCKS_GUARD = PROCESSOR.document_locks_guard
@@ -245,46 +206,15 @@ def worker(): return PROCESSOR.worker()
 
 # ───────────────────────── RAG-контекст ─────────────────────────
 # ───────────────────────── Калибровка бюджета контекста по замерам Ollama ─────────────────────────
-CPT_DEFAULT = 2.0   # прежняя консервативная оценка «символов на токен»: пока замеров нет, поведение не меняется
+from core.chat import ContextCalibration  # noqa: E402
 
-def _calib_load(model):
-    try: d = json.loads(meta_get("calib:" + str(model), "") or "{}")
-    except (ValueError, TypeError): d = {}
-    cpt = [float(x) for x in (d.get("cpt") or []) if isinstance(x, (int, float))][-20:]
-    out = [int(x) for x in (d.get("out") or []) if isinstance(x, (int, float))][-20:]
-    return cpt, out
+CALIBRATION = ContextCalibration(meta_get, meta_set)
+_calib_load = CALIBRATION._load
+calib_cpt = CALIBRATION.cpt
+calib_reserve = CALIBRATION.reserve
+calib_record = CALIBRATION.record
 
-def calib_cpt(model):
-    """(символов на токен, число замеров). Консервативно: до 5 замеров берём минимум, далее 25-й перцентиль (плотные
-    таблицы и коды дают меньше символов на токен, чем проза), с запасом 8 %. Значение ограничено 1.6–3.6."""
-    cpt, _ = _calib_load(model)
-    if not cpt: return CPT_DEFAULT, 0
-    s = sorted(cpt)
-    base = s[0] if len(s) < 5 else s[int(len(s) * 0.25)]
-    return max(1.6, min(3.6, base * 0.92)), len(cpt)
-
-def calib_reserve(model, old_reserve, think):
-    """Резерв окна под размышления и ответ: по 90-му перцентилю реальной длины генерации (eval_count) с запасом 30 %.
-    Не больше прежней фиксированной оценки; пока замеров меньше 5 — прежняя оценка."""
-    _, out = _calib_load(model)
-    if len(out) < 5: return old_reserve
-    p90 = sorted(out)[min(len(out) - 1, int(len(out) * 0.9))]
-    return min(old_reserve, max(1536 if think else 1024, int(p90 * 1.3) + 256))
-
-def calib_record(model, chars, prompt_tokens, out_tokens, num_ctx):
-    """Сохраняет замер. prompt_eval_count на актуальных версиях Ollama — размер всего промпта (в т.ч. из кэша префикса).
-    Замеры, где окно было заполнено (Ollama могла усечь промпт) или плотность неправдоподобна, отбрасываются."""
-    try:
-        cpt, out = _calib_load(model)
-        if isinstance(prompt_tokens, (int, float)) and prompt_tokens >= 50 and chars >= 200 and prompt_tokens < num_ctx * 0.97:
-            sample = chars / prompt_tokens
-            if 1.0 <= sample <= 5.0: cpt.append(round(sample, 3))
-        if isinstance(out_tokens, (int, float)) and out_tokens > 0: out.append(int(out_tokens))
-        meta_set("calib:" + str(model), json.dumps({"cpt": cpt[-20:], "out": out[-20:]}))
-    except Exception:
-        logging.exception("Не удалось сохранить замер токенизации")
-
-from core.chat import ChatContextBuilder, ABBR_RULE, trim_history  # noqa: E402
+from core.chat import ChatContextBuilder  # noqa: E402
 
 CHAT_CONTEXT = ChatContextBuilder(
     query=q,
@@ -304,15 +234,6 @@ def build_ctx(chat, question, prev, em, settings=None):
     """Совместимый адаптер; реализация сборки контекста находится в core.chat."""
     return CHAT_CONTEXT.build(chat, question, prev, em, settings)
 
-
-def compact_sources(src, limit=600):
-    """Для хранения и показа: текст источника режется до превью (целые документы и длинные чанки не раздувают БД)."""
-    out = []
-    for s in src or []:
-        d = dict(s); t = str(d.get("text") or "")
-        d["text"] = t if len(t) <= limit else t[:limit].rstrip() + "…"
-        out.append(d)
-    return out
 
 # ───────────────────────── Устойчивый разбор JSON модели ─────────────────────────
 
@@ -349,53 +270,22 @@ def _verify_job(mid, answer, src, settings):
     return ANSWER_VERIFICATION._run(mid, answer, src, settings)
 
 def fix_stats(mid, raw):
-    """Разбирает stats сообщения; «висящая» проверка (приложение перезапускали) помечается как прерванная."""
-    try: st = json.loads(raw) if raw else {}
-    except Exception: st = {}
-    if st.get("verifying") and not ANSWER_VERIFICATION.is_active(mid):
-        st.pop("verifying", None)
-        st["verification"] = {"status": "not_checked", "summary": "Проверка была прервана (перезапуск приложения).", "claims": []}
-    return st
+    """Совместимый адаптер; реализация находится в AnswerVerificationManager."""
+    return ANSWER_VERIFICATION.fix_stats(mid, raw)
 
 # ───────────────────────── HTTP ─────────────────────────
 from core.http_server import (  # noqa: E402
-    BadRequest, ClientGone, RouteRegistry, create_handler, serialize_by_key,
+    ClientGone, RouteRegistry, make_server as _make_server, serialize_by_key,
 )
 
 ROUTES = RouteRegistry()
 R = ROUTES.routes  # legacy alias
 route = ROUTES.route
 serialized_chat = serialize_by_key(lambda _handler, match, _query: int(match[1]))
-_STATE_LOCK = threading.RLock()   # короткие критические секции: проверка дубликатов + вставка, постановка в очередь
 
 def delete_documents(ids):
-    """Удаляет документы с чанками, FTS-записями и файлами. Идущая обработка прерывается (CANCEL), а не ожидается."""
-    ids = sorted({int(i) for i in ids})
-    if not ids: return 0
-    for i in ids: CANCEL.add(i)
-    locks, got = [], []
-    try:
-        for i in ids:
-            locks.append(lock_document(i, 120)); got.append(i)
-        ph = ",".join("?" * len(ids))
-        c = DATABASE.connect(timeout=60); c.execute("PRAGMA foreign_keys=ON"); c.execute("PRAGMA busy_timeout=60000")
-        try:
-            exts = {r[0]: r[1] for r in c.execute(f"SELECT id,ext FROM documents WHERE id IN ({ph})", ids)}
-            if DATABASE.has_fts5: c.execute(f"DELETE FROM chunks_fts WHERE doc_id IN ({ph})", ids)
-            c.execute(f"DELETE FROM documents WHERE id IN ({ph})", ids); c.commit()
-        finally:
-            c.close()
-        bump(*ids)
-        for i, ext in exts.items():
-            try: os.remove(f"{DATA}/files/{i}{ext}")
-            except OSError: pass
-        for i in ids: forget_document(i)
-        return len(exts)
-    except BaseException:
-        for i in got: CANCEL.discard(i)   # эти документы не обрабатывались — флаг отмены им не нужен
-        raise
-    finally:
-        for lk in reversed(locks): lk.release()
+    """Совместимый адаптер; реализация находится в DocumentProcessor."""
+    return PROCESSOR.delete_documents(ids)
 
 H = ROUTES.create_handler(MAX_JSON_BYTES, logger=logging)
 
@@ -403,28 +293,12 @@ H = ROUTES.create_handler(MAX_JSON_BYTES, logger=logging)
 
 
 def _analysis_chat(prompt, settings):
-    options = {"temperature": 0.2, "top_p": 0.85, "num_ctx": int(settings.get("num_ctx", 8192)), "num_predict": min(1200, max(700, int(settings.get("num_predict", 1000) or 1000)))}
-    payload = {"model": settings["chat_model"], "stream": False, "think": False,
-               "messages": [{"role": "system", "content": "Ты анализируешь техническую документацию. Используй только предоставленный текст. Не додумывай отсутствующие сведения. Сохраняй обозначения, числа, единицы измерения и условия. Если данных нет, прямо укажи это."},
-                            {"role": "user", "content": prompt}], "options": options, "keep_alive": settings.get("keep_alive", "30m")}
-    _acquire_ollama(False)
-    try:
-        try:
-            with oll("/api/chat", payload, t=900, lock=False) as response:
-                data = json.loads(response.read().decode("utf-8"))
-        except RuntimeError as exc:
-            if "think" not in str(exc): raise
-            payload.pop("think", None)
-            with oll("/api/chat", payload, t=900, lock=False) as response:
-                data = json.loads(response.read().decode("utf-8"))
-    finally:
-        OLLAMA_LOCK.release()
-    message = (data.get("message") or {}).get("content", "").strip()
-    if not message:
-        raise RuntimeError("Модель вернула пустой результат анализа")
-    return message
+    """Совместимый адаптер; реализация находится в core.document_analysis."""
+    return analysis_chat(prompt, settings, oll=oll,
+                         acquire_ollama=lambda: _acquire_ollama(False),
+                         release_ollama=OLLAMA_LOCK.release)
 
-from core.document_analysis import DocumentAnalyzer  # noqa: E402
+from core.document_analysis import DocumentAnalyzer, analysis_chat  # noqa: E402
 
 ANALYZER = DocumentAnalyzer(
     query=q, settings=S, chat=_analysis_chat,
@@ -494,645 +368,70 @@ register_project_chat_routes(
 register_document_read_routes(ROUTES, query=q, active_project_id=active_project_id,
                               files_dir=os.path.join(DATA, "files"))
 
-@route("POST", "/api/reranker/test")
-def _(h, m, qs):
-    """Ручная проверка reranker: загружает модель (если ещё нет) и сравнивает оценки релевантного и нерелевантного фрагментов."""
-    res = RUNTIME.knowledge_service.reranker_selftest(model_name=S.get("reranker_model") or "BAAI/bge-reranker-v2-m3",
-                                      device=S.get("reranker_device", "auto"))
-    res["status"] = RUNTIME.knowledge_service.reranker_status(model_name=S.get("reranker_model") or "BAAI/bge-reranker-v2-m3",
-                                              enabled=bool(S.get("reranker_enabled", True)), device=S.get("reranker_device", "auto"))
-    h.js(res)
+from core.chat import ChatService  # noqa: E402
 
-_TESS = {"key": None, "t": 0.0, "ok": False, "langs": []}
+CHAT_SERVICE = ChatService(
+    query=q, database=DATABASE, context_builder=CHAT_CONTEXT, calibration=CALIBRATION, oll=oll,
+    acquire_ollama=lambda: _acquire_ollama(False), release_ollama=OLLAMA_LOCK.release,
+    verification=ANSWER_VERIFICATION, client_gone=ClientGone, logger=logging,
+)
 
-def _tess_info():
-    """Результат `tesseract --list-langs` кэшируется на минуту: статус опрашивается интерфейсом регулярно."""
-    key = S["tesseract_cmd"]
-    if _TESS["key"] == key and time.time() - _TESS["t"] < 60:
-        return _TESS["ok"], _TESS["langs"]
-    ok, langs = False, []
-    try:
-        r = subprocess.run([key, "--list-langs"], capture_output=True, timeout=10, creationflags=NOWIN)
-        ok = r.returncode == 0; langs = [l.strip() for l in r.stdout.decode("utf-8", "replace").splitlines()[1:] if l.strip()]
-    except Exception: pass
-    _TESS.update(key=key, t=time.time(), ok=ok, langs=langs)
-    return ok, langs
+from core.http_routes import (  # noqa: E402
+    register_status_routes, register_document_write_routes, register_knowledge_routes,
+    register_message_routes, register_chat_send_route,
+)
 
-_PS = {"t": 0.0, "v": None}
-_GPU = {"t": 0.0, "v": None, "ttl": 5.0}
-
-def _ollama_loaded():
-    """Модели в памяти Ollama по GET /api/ps (поля size, size_vram, context_length — по документации Ollama).
-    Показывает реальное размещение GPU/CPU: gpu_pct < 100 значит, что часть модели ушла в оперативную память.
-    Кэш 3 с. None — Ollama не ответила; [] — моделей в памяти нет. Не ждёт шлюз генерации (lock=False)."""
-    if time.time() - _PS["t"] < 3:
-        return _PS["v"]
-    out = None
-    try:
-        with oll("/api/ps", t=3, lock=False) as r:
-            data = json.loads(r.read())
-        out = []
-        for x in data.get("models") or []:
-            size, vram = int(x.get("size") or 0), int(x.get("size_vram") or 0)
-            out.append({"name": x.get("name") or x.get("model") or "?", "size": size, "size_vram": vram,
-                        "gpu_pct": round(100 * min(vram, size) / size) if size > 0 else None,
-                        "ctx": x.get("context_length")})   # у старых версий Ollama поля может не быть
-    except Exception:
-        out = None
-    _PS.update(t=time.time(), v=out)
-    return out
-
-def _gpu_info():
-    """Объём и занятость видеопамяти через nvidia-smi (идёт с драйвером NVIDIA). Нет утилиты или ошибка — None.
-    Кэш 5 с; при отсутствии nvidia-smi повторная проверка раз в минуту."""
-    if time.time() - _GPU["t"] < _GPU["ttl"]:
-        return _GPU["v"]
-    v = None
-    try:
-        r = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,memory.used", "--format=csv,noheader,nounits"],
-                           capture_output=True, timeout=3, creationflags=NOWIN)
-        if r.returncode == 0:
-            name, total, used = r.stdout.decode("utf-8", "replace").strip().splitlines()[0].rsplit(",", 2)
-            v = {"name": name.strip(), "total_mb": int(total), "used_mb": int(used)}
-    except Exception:
-        v = None
-    _GPU.update(t=time.time(), v=v, ttl=5.0 if v else 60.0)
-    return v
-
-@route("GET", "/api/status")
-def _(h, m, qs):
-    st = {"ollama": False, "models": [], "tess": False, "langs": [], "pdf": fitz is not None, "xlsx": openpyxl is not None,
-          "numpy": np is not None, "pil": HAS_PIL,
-          "embedding_model_indexed": meta_get("embedding_model", S["embed_model"]), "version": APP_VERSION, "queue": JOBS.qsize(),
-          "busy": _INTERACTIVE[0] > 0}
-    try:
-        # lock=False: список моделей — лёгкий запрос, он не должен ждать окончания генерации или индексации
-        with oll("/api/tags", t=5, lock=False) as r: st["models"] = [x["name"] for x in json.loads(r.read())["models"]]; st["ollama"] = True
-    except Exception as e: st["err"] = str(e)
-    cs, co = _chunk_params()
-    st["chunking"] = {"size": cs, "overlap": co, "stale": len(_stale_chunk_docs()), "running": len(RECHUNK),
-                      "total": q("SELECT COUNT(*) n FROM documents WHERE status='ready'")[0]["n"]}
-    st["loaded"] = _ollama_loaded() if st["ollama"] else None
-    st["gpu"] = _gpu_info()
-    st["tess"], st["langs"] = _tess_info()
-    exe = _abbyy_exe(); st["abbyy"] = bool(exe); st["abbyy_path"] = exe or ""; st["ocr_engine"] = S.get("ocr_engine", "tesseract")
-    st["reranker"] = RUNTIME.knowledge_service.reranker_status(
-        model_name=S.get("reranker_model", "BAAI/bge-reranker-v2-m3"),
-        enabled=bool(S.get("reranker_enabled", True)),
-        device=S.get("reranker_device", "auto"),
-    )
-    h.js(st)
-
-@route("POST", r"/api/docs/(\d+)/analysis")
-def _(h, m, qs):
-    did = int(m[1])
-    try: rid = start_document_analysis(did, active_project_id())
-    except ValueError as exc: return h.js({"error": str(exc)}, 400)
-    h.js({"run_id": rid})
-
-@route("GET", r"/api/docs/(\d+)/analysis")
-def _(h, m, qs):
-    did = int(m[1]); pid = active_project_id()
-    rows = q("SELECT id,status,progress,total,phase,error,result,model,created,updated FROM document_analysis_runs WHERE doc_id=? AND project_id=? ORDER BY id DESC LIMIT 1", (did, pid))
-    if not rows: return h.js({"run": None, "sections": []})
-    run = rows[0]
-    sections = q("SELECT section_no,page_start,page_end,status,summary FROM document_analysis_sections WHERE run_id=? ORDER BY section_no", (run["id"],))
-    if run.get("result"):
-        try: run["result"] = json.loads(run["result"])
-        except Exception: run["result"] = None
-    h.js({"run": run, "sections": sections})
-
-@route("POST", "/api/upload")
-def _(h, m, qs):
-    name = os.path.basename(qs.get("name", "doc").replace("\\", "/")); ext = os.path.splitext(name)[1].lower()
-    where = (qs.get("path") or name)[:500]; pid = active_project_id()
-    if ext not in EXT:
-        h.close_connection = True; return h.js({"error": f"«{name}»: формат не поддерживается ({', '.join(EXT)})"}, 400)
-    if qs.get("chat") and not q("SELECT id FROM chats WHERE id=? AND project_id=?", (int(qs["chat"]), pid)):
-        h.close_connection = True; return h.js({"error": "Чат не найден в текущем проекте"}, 404)
-    fd, tmp = tempfile.mkstemp(prefix="upload_", dir=f"{DATA}/files"); os.close(fd)
-    did = None; replaced = dup = False
-    try:
-        # Тело принимается в уникальный временный файл БЕЗ общей блокировки: медленная загрузка не стопорит остальные запросы.
-        size, sha = h.body_to(tmp, int(S["max_upload_mb"]) * 1024 * 1024)
-        if size == 0: os.remove(tmp); return h.js({"error": "Файл пуст"}, 400)
-        requeue = False; old_id = None
-        with _STATE_LOCK:   # короткая секция: проверка дубликата + вставка (иначе параллельные загрузки создают дубли)
-            # Дубликат определяется по SHA-256 содержимого, а не по имени/пути.
-            ex = q("SELECT id,name,orig,status FROM documents WHERE project_id=? AND sha=? ORDER BY id LIMIT 1", (pid, sha))
-            if ex:
-                did = ex[0]["id"]; dup = True; os.remove(tmp)
-                requeue = ex[0]["status"] == "error"   # идентичный файл ранее не проиндексировался — запускаем повторно
-            else:
-                old = q("SELECT id,status FROM documents WHERE project_id=? AND orig=? AND ext=?", (pid, where, ext)) if S.get("replace_versions") else []
-                if old:
-                    old_id = old[0]["id"]
-                else:
-                    did = q("INSERT INTO documents(name,orig,ext,size,sha,status,created,project_id) VALUES(?,?,?,?,?,'queued',?,?)", (name, where, ext, size, sha, time.time(), pid), True)
-                    try: os.replace(tmp, f"{DATA}/files/{did}{ext}")
-                    except Exception:
-                        q("DELETE FROM documents WHERE id=?", (did,)); raise
-                    JOBS.put(did)
-        if requeue:
-            try: lk = lock_document(did, 5)
-            except TimeoutError: lk = None
-            if lk:
-                try:
-                    current = q("SELECT status FROM documents WHERE id=? AND project_id=?", (did, pid))
-                    if current and current[0]["status"] == "error":
-                        q("UPDATE documents SET status='queued',progress='Повторная обработка',error=NULL WHERE id=?", (did,))
-                        JOBS.put(did); bump(did)
-                finally: lk.release()
-        elif old_id is not None:
-            # Новая версия файла с тем же путём: текущая обработка старой версии ПРЕРЫВАЕТСЯ, а не ожидается.
-            did = old_id
-            CANCEL.add(did)
-            try: lk = lock_document(did, 180)
-            except TimeoutError:
-                CANCEL.discard(did)
-                os.remove(tmp)
-                return h.js({"error": f"«{name}» сейчас обрабатывается; повторите загрузку через минуту"}, 409)
-            try:
-                CANCEL.discard(did)
-                current = q("SELECT status FROM documents WHERE id=? AND project_id=?", (did, pid))
-                if not current: raise RuntimeError("Документ исчез из базы во время загрузки; повторите попытку")
-                os.replace(tmp, f"{DATA}/files/{did}{ext}")
-                q("UPDATE documents SET sha=?,size=?,status='queued',progress='Новая версия в очереди',error=NULL,pages=0,ocr_pages=0,chunks=0,chars=0 WHERE id=?", (sha, size, did))
-                bump(did); replaced = True
-                if current[0]["status"] != "queued": JOBS.put(did)
-            finally: lk.release()
-    except BaseException:
-        if os.path.exists(tmp):
-            try: os.remove(tmp)
-            except OSError: pass
-        raise
-    if qs.get("chat"): q("INSERT OR IGNORE INTO chat_docs VALUES(?,?)", (int(qs["chat"]), did))
-    h.js({"id": did, "replaced": replaced, "dup": dup})
-
-@route("POST", r"/api/docs/(\d+)/retry")
-def _(h, m, qs):
-    i = int(m[1])
-    if not q("SELECT id FROM documents WHERE id=? AND project_id=?", (i, active_project_id())): return h.js({"error": "Документ не найден"}, 404)
-    try: lk = lock_document(i, 5)
-    except TimeoutError: return h.js({"error": "Документ уже обрабатывается"}, 409)
-    try:
-        r = q("SELECT status FROM documents WHERE id=? AND project_id=?", (i, active_project_id()))
-        if not r: return h.js({"error": "Документ не найден"}, 404)
-        if r[0]["status"] not in ("error", "ready"): return h.js({"error": "Документ уже обрабатывается"}, 409)
-        CANCEL.discard(i)
-        q("UPDATE documents SET status='queued',error=NULL WHERE id=?", (i,))
-        JOBS.put(i); bump(i)
-    finally: lk.release()
-    h.js({"ok": 1})
-
-@route("POST", "/api/reindex")
-def _(h, m, qs):
-    with _STATE_LOCK:
-        active = q("SELECT COUNT(*) n FROM documents WHERE status IN ('queued','processing')")[0]["n"]
-        if active or RECHUNK: return h.js({"error": "Дождитесь завершения текущей обработки документов."}, 409)
-        ids = [r["id"] for r in q("SELECT id FROM documents ORDER BY id")]
-        if not ids: return h.js({"ok": 1, "queued": 0})
-        q("UPDATE documents SET status='queued',progress='Ожидание переиндексации',error=NULL")
-        bump()
-        for i in ids: JOBS.put(i)
-    h.js({"ok": 1, "queued": len(ids), "model": S["embed_model"]})
-
-@route("POST", "/api/rechunk")
-def _(h, m, qs):
-    """Переразбивает готовые документы на фрагменты текущего размера из сохранённого текста: без повторного извлечения и OCR.
-    Документы остаются доступными для поиска до замены фрагментов."""
-    with _STATE_LOCK:
-        busy = q("SELECT COUNT(*) n FROM documents WHERE status IN ('queued','processing')")[0]["n"]
-        if busy or RECHUNK: return h.js({"error": "Дождитесь завершения текущей обработки документов."}, 409)
-        ids = [r["id"] for r in _stale_chunk_docs()]
-        if not ids: return h.js({"ok": 1, "queued": 0})
-        for k in range(0, len(ids), 400):
-            part = ids[k:k + 400]
-            q(f"UPDATE documents SET progress='Ожидание переразбиения',error=NULL WHERE id IN ({','.join('?' * len(part))})", part, True)
-        RECHUNK.update(ids)
-        for i in ids: JOBS.put(i)
-    cs, co = _chunk_params()
-    h.js({"ok": 1, "queued": len(ids), "chunk_size": cs, "chunk_overlap": co})
-
-@route("DELETE", r"/api/docs/(\d+)")
-def _(h, m, qs):
-    i = int(m[1])
-    if not q("SELECT id FROM documents WHERE id=? AND project_id=?", (i, active_project_id())): return h.js({"error": "Документ не найден в текущем проекте"}, 404)
-    delete_documents([i])   # если документ обрабатывается — обработка прерывается
-    h.js({"ok": 1})
-
-@route("POST", "/api/docs/delete")
-def _(h, m, qs):
-    pid = active_project_id()
-    try: ids = sorted(set(int(x) for x in h.jbody().get("ids", [])))
-    except (TypeError, ValueError): raise BadRequest("ids: ожидается список чисел")
-    if not ids: return h.js({"deleted": 0})
-    valid = []
-    for k in range(0, len(ids), 500):
-        part = ids[k:k + 500]
-        valid += [r["id"] for r in q("SELECT id FROM documents WHERE project_id=? AND id IN (%s)" % ",".join("?" * len(part)), [pid] + part)]
-    h.js({"deleted": delete_documents(valid)})
-
-def _glossary_payload(body):
-    term = re.sub(r"\s+", " ", str(body.get("term") or "").strip())
-    expansion = str(body.get("expansion") or "").strip()
-    notes = str(body.get("notes") or "").strip()
-    if not term or len(term) > 100:
-        raise ValueError("Обозначение: от 1 до 100 символов")
-    if not expansion or len(expansion) > 2000:
-        raise ValueError("Расшифровка/значение: от 1 до 2000 символов")
-    if len(notes) > 3000:
-        raise ValueError("Примечание: максимум 3000 символов")
-    normalized = term.casefold()
-    return term, normalized, expansion, notes
-
-
-@route("GET", "/api/glossary")
-def _(h, m, qs):
-    h.js(q("SELECT id,term,expansion,notes,created,updated FROM glossary_entries WHERE project_id=? ORDER BY term COLLATE NOCASE,id", (active_project_id(),)))
-
-@route("POST", "/api/glossary")
-def _(h, m, qs):
-    try:
-        term, normalized, expansion, notes = _glossary_payload(h.jbody())
-    except ValueError as e:
-        return h.js({"error": str(e)}, 400)
-    now = time.time()
-    try:
-        gid = q("INSERT INTO glossary_entries(project_id,term,normalized_term,expansion,notes,created,updated) VALUES(?,?,?,?,?,?,?)",
-                (active_project_id(), term, normalized, expansion, notes, now, now), True)
-    except sqlite3.IntegrityError:
-        return h.js({"error": "Такое обозначение уже есть в справочнике этого проекта"}, 409)
-    h.js({"id": gid, "ok": 1})
-
-@route("PATCH", r"/api/glossary/(\d+)")
-def _(h, m, qs):
-    gid = int(m[1]); pid = active_project_id()
-    if not q("SELECT id FROM glossary_entries WHERE id=? AND project_id=?", (gid, pid)):
-        return h.js({"error": "Запись справочника не найдена"}, 404)
-    try:
-        term, normalized, expansion, notes = _glossary_payload(h.jbody())
-    except ValueError as e:
-        return h.js({"error": str(e)}, 400)
-    try:
-        q("UPDATE glossary_entries SET term=?,normalized_term=?,expansion=?,notes=?,updated=? WHERE id=? AND project_id=?",
-          (term, normalized, expansion, notes, time.time(), gid, pid), True)
-    except sqlite3.IntegrityError:
-        return h.js({"error": "Такое обозначение уже есть в справочнике этого проекта"}, 409)
-    h.js({"ok": 1})
-
-@route("DELETE", r"/api/glossary/(\d+)")
-def _(h, m, qs):
-    gid = int(m[1]); pid = active_project_id()
-    if not q("SELECT id FROM glossary_entries WHERE id=? AND project_id=?", (gid, pid)):
-        return h.js({"error": "Запись справочника не найдена"}, 404)
-    q("DELETE FROM glossary_entries WHERE id=? AND project_id=?", (gid, pid), True)
-    h.js({"ok": 1})
-
-
-def _manual_knowledge_payload(body):
-    title = str(body.get("title") or "").strip()[:160]
-    text = str(body.get("text") or "").strip()
-    if not text: raise ValueError("Текст ручного знания пуст")
-    if len(text) > 20000: raise ValueError("Ручное знание не должно превышать 20 000 символов")
-    if not title: title = re.sub(r"\s+", " ", text.splitlines()[0])[:160]
-    return title, text
-
-@route("GET", "/api/manual-knowledge")
-def _(h, m, qs):
-    h.js(q("SELECT id,title,text,source_doc_id,source_page,source_chunk_id,created,updated FROM manual_knowledge WHERE project_id=? ORDER BY updated DESC", (active_project_id(),)))
-
-@route("POST", "/api/manual-knowledge")
-def _(h, m, qs):
-    body=h.jbody()
-    try: title,text=_manual_knowledge_payload(body)
-    except ValueError as exc: return h.js({"error":str(exc)},400)
-    pid=active_project_id(); did=body.get("source_doc_id"); page=body.get("source_page"); cid=body.get("source_chunk_id")
-    if did is not None and not q("SELECT id FROM documents WHERE id=? AND project_id=?",(int(did),pid)):
-        return h.js({"error":"Исходный документ не найден в текущем проекте"},404)
-    now=time.time()
-    mid=q("INSERT INTO manual_knowledge(project_id,title,text,source_doc_id,source_page,source_chunk_id,created,updated) VALUES(?,?,?,?,?,?,?,?)",
-          (pid,title,text,int(did) if did is not None else None,int(page) if page is not None else None,int(cid) if cid is not None else None,now,now),True)
-    h.js({"id":mid,"ok":1})
-
-@route("PATCH", r"/api/manual-knowledge/(\d+)")
-def _(h,m,qs):
-    mid=int(m[1]); pid=active_project_id()
-    if not q("SELECT id FROM manual_knowledge WHERE id=? AND project_id=?",(mid,pid)): return h.js({"error":"Ручное знание не найдено"},404)
-    try: title,text=_manual_knowledge_payload(h.jbody())
-    except ValueError as exc: return h.js({"error":str(exc)},400)
-    q("UPDATE manual_knowledge SET title=?,text=?,updated=? WHERE id=? AND project_id=?",(title,text,time.time(),mid,pid),True)
-    h.js({"ok":1})
-
-@route("DELETE", r"/api/manual-knowledge/(\d+)")
-def _(h,m,qs):
-    mid=int(m[1]); pid=active_project_id()
-    if not q("SELECT id FROM manual_knowledge WHERE id=? AND project_id=?",(mid,pid)): return h.js({"error":"Ручное знание не найдено"},404)
-    q("DELETE FROM manual_knowledge WHERE id=? AND project_id=?",(mid,pid),True); h.js({"ok":1})
-
-
-@route("POST", "/api/notes")
-def _(h, m, qs):
-    # Совместимый endpoint старой формы: теперь запись сохраняется именно в отдельный ручной слой.
-    body = h.jbody()
-    try: title, text = _manual_knowledge_payload(body)
-    except ValueError as exc: return h.js({"error": str(exc)}, 400)
-    pid = active_project_id()
-    duplicate = q("SELECT id FROM manual_knowledge WHERE project_id=? AND title=? AND text=?", (pid, title, text))
-    if duplicate: return h.js({"id": duplicate[0]["id"], "dup": True})
-    now = time.time()
-    mid = q("INSERT INTO manual_knowledge(project_id,title,text,created,updated) VALUES(?,?,?,?,?)", (pid,title,text,now,now), True)
-    h.js({"id": mid, "manual": True})
-
-@route("PATCH", r"/api/messages/(\d+)")
-def _(h, m, qs):
-    r = h.jbody().get("rating")
-    if r not in (-1, 0, 1): return h.js({"error": "rating: -1, 0 или 1"}, 400)
-    mid = int(m[1])
-    if not q("SELECT m.id FROM messages m JOIN chats c ON c.id=m.chat_id WHERE m.id=? AND m.role='assistant' AND c.project_id=?", (mid, active_project_id())):
-        return h.js({"error": "Сообщение не найдено в текущем проекте"}, 404)
-    q("UPDATE messages SET rating=? WHERE id=?", (r or None, mid)); h.js({"ok": 1})
-
-@route("GET", r"/api/messages/(\d+)")
-def _(h, m, qs):
-    mid = int(m[1])
-    r = q("SELECT m.id,m.stats FROM messages m JOIN chats c ON c.id=m.chat_id WHERE m.id=? AND c.project_id=?", (mid, active_project_id()))
-    if not r: return h.js({"error": "Сообщение не найдено в текущем проекте"}, 404)
-    h.js({"id": mid, "stats": fix_stats(mid, r[0]["stats"])})
-
-@route("GET", "/api/feedback")
-def _(h, m, qs):
-    rows = q("""SELECT a.id,a.chat_id,a.rating,a.content AS answer,a.sources,a.created,
-                (SELECT u.content FROM messages u WHERE u.chat_id=a.chat_id AND u.id<a.id AND u.role='user' ORDER BY u.id DESC LIMIT 1) AS question
-                FROM messages a JOIN chats c ON c.id=a.chat_id WHERE a.role='assistant' AND a.rating IS NOT NULL AND c.project_id=? ORDER BY a.id""", (active_project_id(),))
-    for r in rows:
-        try: r["sources"] = [{"name": x.get("name"), "page": x.get("page"), "score": x.get("score")} for x in json.loads(r["sources"] or "[]")]
-        except Exception: r["sources"] = []
-    b = json.dumps(rows, ensure_ascii=False, indent=1).encode("utf-8")
-    h.send_response(200); h.send_header("Content-Type", "application/json; charset=utf-8")
-    h.send_header("Content-Disposition", "attachment; filename=feedback.json"); h.send_header("Content-Length", str(len(b))); h.end_headers(); h.wfile.write(b)
-
-@route("GET", r"/api/chats/(\d+)/export")
-def _(h, m, qs):
-    cid = int(m[1]); fmt = qs.get("format", "md").lower()
-    if fmt not in ("md", "txt"): return h.js({"error": "Формат экспорта: md или txt"}, 400)
-    chats_row = q("SELECT title FROM chats WHERE id=? AND project_id=?", (cid, active_project_id()))
-    if not chats_row: return h.js({"error": "Чат не найден"}, 404)
-    msgs = q("SELECT role,content,thinking,sources,created FROM messages WHERE chat_id=? ORDER BY id", (cid,))
-    title = chats_row[0]["title"] or "Чат"
-    lines = [("# " + title) if fmt == "md" else title, "" ]
-    for x in msgs:
-        role = "Пользователь" if x["role"] == "user" else "Ассистент"
-        lines += [(("## " if fmt == "md" else "") + role), x["content"] or "", ""]
-        if x["sources"]:
-            try: sources = json.loads(x["sources"])
-            except Exception: sources = []
-            if sources:
-                lines.append("Источники:" if fmt == "txt" else "**Источники:**")
-                for z in sources:
-                    lines.append(f"- {z.get('name','Документ')}" + (f", стр. {z['page']}" if z.get("page") else ""))
-                lines.append("")
-    data = "\n".join(lines).encode("utf-8")
-    h.send_response(200); h.send_header("Content-Type", "text/plain; charset=utf-8")
-    h.send_header("Content-Disposition", f"attachment; filename=chat_{cid}.{fmt}")
-    h.send_header("Content-Length", str(len(data))); h.end_headers(); h.wfile.write(data)
-
-def _clean_history(prev):
-    """Убирает «осиротевшие» вопросы (ответ не сохранился: ошибка или «Стоп» до первого токена) — иначе в истории два user подряд."""
-    out = []
-    for i, mm in enumerate(prev):
-        nxt = prev[i + 1]["role"] if i + 1 < len(prev) else None
-        if mm["role"] == "user" and nxt in (None, "user"):
-            continue
-        out.append(mm)
-    return out
-
-@route("POST", r"/api/chats/(\d+)/send")
-@serialized_chat
-def _(h, m, qs):
-    raw_txt = h.jbody().get("content")
-    txt = raw_txt.strip() if isinstance(raw_txt, str) else ""
-    cid = int(m[1]); chat = q("SELECT * FROM chats WHERE id=? AND project_id=?", (cid, active_project_id()))
-    if not chat or not txt: return h.js({"error": "Пустой запрос"}, 400)
-    chat = chat[0]
-    if len(txt) > 20000: return h.js({"error": "Сообщение слишком длинное (лимит 20 000 символов)"}, 413)
-    settings = dict(S)
-    # Сначала атомарно сохраняем сообщение и обновляем чат. До успешного COMMIT
-    # клиент не получает HTTP 200 и не начинает читать пустой NDJSON-поток.
-    c = None
-    try:
-        c = DATABASE.connect(timeout=60)
-        c.row_factory = sqlite3.Row
-        c.execute("PRAGMA foreign_keys=ON")
-        c.execute("PRAGMA busy_timeout=60000")
-        c.execute("BEGIN IMMEDIATE")
-        prev = _clean_history([dict(r) for r in c.execute(
-            "SELECT role,content FROM messages WHERE chat_id=? ORDER BY id DESC LIMIT ?",
-            (cid, int(settings["history_msgs"]))
-        ).fetchall()][::-1])
-        c.execute(
-            "INSERT INTO messages(chat_id,role,content,created) VALUES(?,?,?,?)",
-            (cid, "user", txt, time.time())
-        )
-        if chat["title"] == "Новый чат":
-            c.execute("UPDATE chats SET title=? WHERE id=?", (txt[:50], cid))
-        c.execute("UPDATE chats SET updated=? WHERE id=?", (time.time(), cid))
-        c.commit()
-    except Exception as e:
-        if c is not None:
-            try: c.rollback()
-            except Exception: pass
-        logging.exception("Не удалось сохранить сообщение пользователя для чата %s", cid)
-        return h.js({"error": f"Не удалось сохранить сообщение: {e}"}, 500)
-    finally:
-        if c is not None:
-            c.close()
-
-    h.send_response(200)
-    h.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-    h.send_header("Cache-Control", "no-store")
-    h.send_header("Connection", "close")
-    h.end_headers()
-    h.close_connection = True
-    warns, gone = [], [False]
-    def em(o):
-        if o.get("t") == "warn": warns.append(o.get("x"))
-        try:
-            h.wfile.write((json.dumps(o, ensure_ascii=False) + "\n").encode()); h.wfile.flush()
-        except OSError:
-            gone[0] = True; raise ClientGone()
-    def soft(o):  # событие, потеря которого не критична
-        try: em(o)
-        except ClientGone: pass
-    content = think = ""; src = []; stats = {}; t_ctx = t_first = None; t_start = time.time()
-    done_reason = gen_error = None; prompt_tokens = None; think_param_sent = False; sent_chars = 0
-    try:
-        try:
-            history_cap = max(600, int(int(settings["num_ctx"]) * calib_cpt(settings["chat_model"])[0] * 0.22))
-            prev = trim_history(prev, history_cap)
-            ctx, src = build_ctx(chat, txt, prev, em, settings); t_ctx = round(time.time() - t_start, 1)
-        except Exception as e:
-            ctx = ""; src = []; em({"t": "warn", "x": f"Поиск по документам не выполнен: {e}"})
-        if src: em({"t": "src", "x": compact_sources(src)})
-        msgs = [{"role": "system", "content": settings["system_prompt"] + "\n\n" + ABBR_RULE}]
-        for pm in prev:
-            cc = _strip_think(pm["content"])
-            if cc: msgs.append({"role": pm["role"], "content": cc})
-        msgs.append({"role": "user", "content": (ctx + "\n\nВОПРОС: " if ctx else "") + txt})
-        sent_chars = sum(len(m["content"]) for m in msgs)   # для калибровки «символов на токен» по prompt_eval_count
-        o = {k: settings[k] for k in ("temperature", "top_p", "top_k", "min_p", "repeat_penalty", "num_ctx", "num_predict")}
-        if settings["seed"] is not None and int(settings["seed"]) >= 0: o["seed"] = int(settings["seed"])
-        pl = {"model": settings["chat_model"], "messages": msgs, "stream": True, "think": bool(settings["think"]), "keep_alive": settings["keep_alive"], "options": o}
-        think_param_sent = bool(pl.get("think"))
-        logging.info("Chat request: model=%s think_requested=%s num_ctx=%s", settings["chat_model"], bool(settings["think"]), o.get("num_ctx"))
-        _acquire_ollama(False)   # очередь к Ollama с таймаутом; чат обгоняет фоновую индексацию и проверку
-        try:
-            try: r = oll("/api/chat", pl)
-            except RuntimeError as e:
-                if "think" not in str(e): raise
-                pl.pop("think"); think_param_sent = False
-                logging.warning("Ollama не приняла параметр think; запрос отправлен без него")
-                r = oll("/api/chat", pl)  # старая версия Ollama без параметра think
-            with r:
-                for line in r:
-                    if not line.strip(): continue
-                    j = json.loads(line)
-                    if j.get("error"): raise RuntimeError(str(j["error"]))   # ошибка Ollama посреди потока (нехватка памяти и т.п.)
-                    mm = j.get("message") or {}
-                    if t_first is None and (mm.get("thinking") or mm.get("content")): t_first = round(time.time() - t_start, 1)
-                    if mm.get("thinking"): think += mm["thinking"]; em({"t": "think", "x": mm["thinking"]})
-                    if mm.get("content"): content += mm["content"]; em({"t": "tok", "x": mm["content"]})
-                    if j.get("done"):
-                        done_reason = j.get("done_reason"); prompt_tokens = j.get("prompt_eval_count")
-                        if j.get("eval_duration"):
-                            stats = {"n": j.get("eval_count"), "prompt": prompt_tokens, "tps": round(j["eval_count"] / j["eval_duration"] * 1e9, 1), "ctx": int(settings["num_ctx"]), "ctx_s": t_ctx, "ttft": t_first, "rq": settings.get("_rq"), "rr": settings.get("_rr"), "bud": settings.get("_bud")}
-        finally:
-            OLLAMA_LOCK.release()
-    except ClientGone:
-        pass                                           # клиент нажал «Стоп» / закрыл вкладку
-    except (BrokenPipeError, ConnectionError):
-        gone[0] = True
-    except Exception as e:
-        gen_error = str(e) or e.__class__.__name__
-        soft({"t": "err", "x": gen_error})
-    disconnected = gone[0]
-    if not disconnected and not gen_error:
-        if done_reason == "length":
-            soft({"t": "warn", "x": "Ответ оборван: достигнут лимит токенов или контекста. Увеличьте num_ctx / «Макс. токенов ответа» или сократите историю."})
-        if prompt_tokens and prompt_tokens >= int(settings["num_ctx"]) * 0.97:
-            soft({"t": "warn", "x": "Контекст заполнен почти полностью: Ollama могла отбросить начало запроса (в том числе часть документов). Увеличьте num_ctx."})
-        elif prompt_tokens and stats.get("n") and prompt_tokens + stats["n"] >= int(settings["num_ctx"]) * 0.98:
-            # Бюджет теперь считается по замерам, поэтому честно сообщаем, если запас под размышления оказался мал.
-            soft({"t": "warn", "x": f"Окно контекста заполнено полностью (промпт {prompt_tokens} + ответ {stats['n']} из {int(settings['num_ctx'])} токенов): "
-                                    "Ollama могла сдвинуть контекст и потерять начало запроса. Запас под ответ скорректируется автоматически; "
-                                    "при повторении увеличьте num_ctx или отключите режим размышления."})
-        if sent_chars and prompt_tokens:
-            calib_record(settings["chat_model"], sent_chars, prompt_tokens, stats.get("n"), int(settings["num_ctx"]))
-    if settings.get("think"):
-        think_channel_received = bool(think.strip() or re.search(r"<think\b", content, re.I))
-        stats["think_requested"] = True
-        stats["think_param_sent"] = bool(think_param_sent)
-        stats["think_channel_received"] = think_channel_received
-        if not think_param_sent or not think_channel_received:
-            stats["think_note"] = ("Ollama не подтвердила отдельный канал размышления. Проверьте совместимость версии Ollama и шаблона qwen3:8b; переключатель сам по себе не гарантирует Think.")
-            logging.warning("Think not confirmed: param_sent=%s channel_received=%s", think_param_sent, think_channel_received)
-        else:
-            logging.info("Think confirmed: separate reasoning channel received")
-    mid = None
-    if content or think:
-        # Прерванный («Стоп») и оборванный ошибкой ответ тоже сохраняются — пользователь не теряет уже сгенерированное.
-        if disconnected: stats["stopped"] = True
-        if gen_error: stats["error"] = gen_error[:300]
-        if done_reason: stats["done_reason"] = done_reason
-        if warns: stats["warnings"] = warns[-6:]
-        verify_async = False
-        if content.strip() and not disconnected and not gen_error and settings.get("verify_answers", True):
-            if src:
-                verify_async = True; stats["verifying"] = True
-            elif q("SELECT 1 FROM documents WHERE project_id=? AND status='ready' LIMIT 1", (chat["project_id"],)):
-                stats["verification"] = {"status": "no_sources", "summary": "Источники не найдены. Ответ не подтверждён документами проекта.", "claims": []}
-        mid = q("INSERT INTO messages(chat_id,role,content,thinking,sources,stats,created) VALUES(?,?,?,?,?,?,?)",
-                (cid, "assistant", content, think, json.dumps(compact_sources(src), ensure_ascii=False), json.dumps(stats, ensure_ascii=False), time.time()), True)
-        if verify_async:
-            # Проверка идёт в фоне: ответ и «Готово» отправляются сразу, интерфейс не блокируется, результат приходит опросом.
-            try:
-                ANSWER_VERIFICATION.start(mid, content, src, settings)
-            except Exception as exc:
-                stats.pop("verifying", None)
-                stats["verification"] = {
-                    "status": "error",
-                    "summary": f"Не удалось запустить проверку ответа: {str(exc)[:250]}",
-                    "claims": [],
-                }
-                q("UPDATE messages SET stats=? WHERE id=?",
-                  (json.dumps(stats, ensure_ascii=False), mid))
-                logging.exception("Не удалось запустить фоновую проверку ответа")
-    if not disconnected:
-        soft({"t": "done", "stats": stats, "id": mid})
+register_status_routes(
+    ROUTES, settings=S, query=q, meta_get=meta_get, ollama=OLLAMA_CLIENT, processor=PROCESSOR,
+    extractor=EXTRACTOR, knowledge_service=KNOWLEDGE, version=APP_VERSION,
+    capabilities={"pdf": fitz is not None, "xlsx": openpyxl is not None, "numpy": np is not None, "pil": HAS_PIL},
+)
+register_document_write_routes(
+    ROUTES, query=q, active_project_id=active_project_id, processor=PROCESSOR, settings=S,
+    files_dir=os.path.join(DATA, "files"), supported_extensions=EXT,
+    start_document_analysis=start_document_analysis,
+)
+register_knowledge_routes(ROUTES, query=q, active_project_id=active_project_id)
+register_message_routes(ROUTES, query=q, active_project_id=active_project_id, fix_stats=fix_stats)
+register_chat_send_route(
+    ROUTES, query=q, active_project_id=active_project_id, chat_service=CHAT_SERVICE,
+    settings=S, serialize=serialized_chat,
+)
 
 # ───────────────────────── Интерфейс ─────────────────────────
 # Интерфейс вынесен в отдельные файлы web/templates и web/static.
-HTML = None
-_HTML_LOCK = threading.Lock()
+from core.http_routes import HtmlTemplate, register_static_routes  # noqa: E402
+
+_HTML_TEMPLATE = HtmlTemplate(os.path.join(BASE, "web", "templates", "index.html"))
 
 
 def load_html():
     """Ленивая загрузка HTML-шаблона: импорт движка не читает web-ресурсы."""
-    global HTML
-    if HTML is not None:
-        return HTML
-    with _HTML_LOCK:
-        if HTML is None:
-            template_path = os.path.join(BASE, "web", "templates", "index.html")
-            with open(template_path, encoding="utf-8") as template_file:
-                HTML = template_file.read()
-    return HTML
+    return _HTML_TEMPLATE.load()
 
 
 register_static_routes(ROUTES, load_html=load_html, web_root=os.path.join(BASE, "web"))
 
+_INSTANCE_LOCK = SingleInstanceLock(os.path.join(DATA, "app.lock"))
 
-_LOCK_FH = None
 
 def acquire_single_instance():
     """Защита от второго экземпляра: два процесса на одной БД запускали бы по воркеру и портили очередь."""
-    global _LOCK_FH
-    fh = open(os.path.join(DATA, "app.lock"), "a+")
-    try:
-        if os.name == "nt":
-            import msvcrt
-            fh.seek(0); msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        fh.close(); return False
-    _LOCK_FH = fh
-    return True
+    return _INSTANCE_LOCK.acquire()
 
 def _backup_db():
     return DATABASE.backup()
 
 def make_server():
     """Порт из QWEN_PORT или PORT; если занят — пробуем следующие 10."""
-    base = int(os.environ.get("QWEN_PORT") or PORT); last = None
-    for port in range(base, base + 11):
-        try: return ThreadingHTTPServer(("127.0.0.1", port), H), port
-        except OSError as e: last = e
-    raise SystemExit(f"Не удалось занять порт {base}–{base + 10}: {last}")
+    return _make_server(H, PORT)
 
 def release_single_instance():
     """Освобождает межпроцессную блокировку после завершения сервера."""
-    global _LOCK_FH
-    if _LOCK_FH is not None:
-        try:
-            _LOCK_FH.close()
-        finally:
-            _LOCK_FH = None
+    _INSTANCE_LOCK.release()
 
 
 def main():
     """Обратная совместимость для старого импорта core.engine.main."""
     from core.application import run
     return run(__import__(__name__, fromlist=["*"]))
-

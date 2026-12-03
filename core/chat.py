@@ -4,10 +4,13 @@
 передаются через конструктор. Алгоритм retrieval остаётся в core.knowledge.
 """
 import json
+import logging
 import re
+import sqlite3
+import time
 
 from core.knowledge import SearchRequest
-from core.textutil import _merge_adjacent_chunks, _strip_think, _terms
+from core.textutil import _merge_adjacent_chunks, _strip_think, _terms, compact_sources
 
 
 ABBR_RULE = (
@@ -35,6 +38,54 @@ _REF_PRONOUN = re.compile(
     r"указанн\w+|предыдущ\w+|выше|второ(?:й|го|м|й)|перво(?:й|го|м)|последн\w+)\b",
     re.I
 )
+
+
+CPT_DEFAULT = 2.0   # прежняя консервативная оценка «символов на токен»: пока замеров нет, поведение не меняется
+
+
+class ContextCalibration:
+    """Калибровка бюджета контекста по реальным замерам Ollama (хранится в app_meta, ключ calib:<модель>)."""
+
+    def __init__(self, meta_get, meta_set):
+        self.meta_get = meta_get
+        self.meta_set = meta_set
+
+    def _load(self, model):
+        try: d = json.loads(self.meta_get("calib:" + str(model), "") or "{}")
+        except (ValueError, TypeError): d = {}
+        cpt = [float(x) for x in (d.get("cpt") or []) if isinstance(x, (int, float))][-20:]
+        out = [int(x) for x in (d.get("out") or []) if isinstance(x, (int, float))][-20:]
+        return cpt, out
+
+    def cpt(self, model):
+        """(символов на токен, число замеров). Консервативно: до 5 замеров берём минимум, далее 25-й перцентиль (плотные
+        таблицы и коды дают меньше символов на токен, чем проза), с запасом 8 %. Значение ограничено 1.6–3.6."""
+        cpt, _ = self._load(model)
+        if not cpt: return CPT_DEFAULT, 0
+        s = sorted(cpt)
+        base = s[0] if len(s) < 5 else s[int(len(s) * 0.25)]
+        return max(1.6, min(3.6, base * 0.92)), len(cpt)
+
+    def reserve(self, model, old_reserve, think):
+        """Резерв окна под размышления и ответ: по 90-му перцентилю реальной длины генерации (eval_count) с запасом 30 %.
+        Не больше прежней фиксированной оценки; пока замеров меньше 5 — прежняя оценка."""
+        _, out = self._load(model)
+        if len(out) < 5: return old_reserve
+        p90 = sorted(out)[min(len(out) - 1, int(len(out) * 0.9))]
+        return min(old_reserve, max(1536 if think else 1024, int(p90 * 1.3) + 256))
+
+    def record(self, model, chars, prompt_tokens, out_tokens, num_ctx):
+        """Сохраняет замер. prompt_eval_count на актуальных версиях Ollama — размер всего промпта (в т.ч. из кэша префикса).
+        Замеры, где окно было заполнено (Ollama могла усечь промпт) или плотность неправдоподобна, отбрасываются."""
+        try:
+            cpt, out = self._load(model)
+            if isinstance(prompt_tokens, (int, float)) and prompt_tokens >= 50 and chars >= 200 and prompt_tokens < num_ctx * 0.97:
+                sample = chars / prompt_tokens
+                if 1.0 <= sample <= 5.0: cpt.append(round(sample, 3))
+            if isinstance(out_tokens, (int, float)) and out_tokens > 0: out.append(int(out_tokens))
+            self.meta_set("calib:" + str(model), json.dumps({"cpt": cpt[-20:], "out": out[-20:]}))
+        except Exception:
+            logging.exception("Не удалось сохранить замер токенизации")
 
 
 def trim_history(prev, max_chars):
@@ -674,3 +725,197 @@ class ChatContextBuilder:
             # исчезать только потому, что документы не дали релевантных чанков.
             return (header + "\nВОПРОС: " + question, []) if glossary_text else ("", [])
         return header + "\n\n".join(blocks), src
+
+
+class MessageSaveError(RuntimeError):
+    """Не удалось сохранить сообщение пользователя (до начала генерации)."""
+
+
+def clean_history(prev):
+    """Убирает «осиротевшие» вопросы (ответ не сохранился: ошибка или «Стоп» до первого токена) — иначе в истории два user подряд."""
+    out = []
+    for i, mm in enumerate(prev):
+        nxt = prev[i + 1]["role"] if i + 1 < len(prev) else None
+        if mm["role"] == "user" and nxt in (None, "user"):
+            continue
+        out.append(mm)
+    return out
+
+
+class ChatService:
+    """Сохранение вопроса, генерация потокового ответа Ollama и запись результата.
+
+    HTTP-детали (заголовки, NDJSON-поток) остаются в маршруте: сервис получает
+    функцию emit(событие), которая при обрыве соединения бросает OSError.
+    """
+
+    def __init__(self, *, query, database, context_builder, calibration, oll,
+                 acquire_ollama, release_ollama, verification, client_gone,
+                 logger=logging):
+        self.query = query
+        self.database = database
+        self.context_builder = context_builder
+        self.calibration = calibration
+        self.oll = oll
+        self.acquire_ollama = acquire_ollama
+        self.release_ollama = release_ollama
+        self.verification = verification
+        self.client_gone = client_gone
+        self.log = logger
+
+    def save_user_message(self, chat, text, settings):
+        """Атомарно сохраняет вопрос и обновляет чат; возвращает очищенную историю ДО этого вопроса.
+        До успешного COMMIT клиент не получает HTTP 200 и не начинает читать пустой NDJSON-поток."""
+        cid = chat["id"]
+        c = None
+        try:
+            c = self.database.connect(timeout=60)
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA foreign_keys=ON")
+            c.execute("PRAGMA busy_timeout=60000")
+            c.execute("BEGIN IMMEDIATE")
+            prev = clean_history([dict(r) for r in c.execute(
+                "SELECT role,content FROM messages WHERE chat_id=? ORDER BY id DESC LIMIT ?",
+                (cid, int(settings["history_msgs"]))
+            ).fetchall()][::-1])
+            c.execute(
+                "INSERT INTO messages(chat_id,role,content,created) VALUES(?,?,?,?)",
+                (cid, "user", text, time.time())
+            )
+            if chat["title"] == "Новый чат":
+                c.execute("UPDATE chats SET title=? WHERE id=?", (text[:50], cid))
+            c.execute("UPDATE chats SET updated=? WHERE id=?", (time.time(), cid))
+            c.commit()
+            return prev
+        except Exception as e:
+            if c is not None:
+                try: c.rollback()
+                except Exception: pass
+            self.log.exception("Не удалось сохранить сообщение пользователя для чата %s", cid)
+            raise MessageSaveError(f"Не удалось сохранить сообщение: {e}") from e
+        finally:
+            if c is not None:
+                c.close()
+
+    def generate(self, chat, txt, prev, settings, emit):
+        """Строит контекст, стримит ответ модели, сохраняет его и запускает фоновую проверку.
+        Возвращает (stats, id_сообщения, клиент_отключился)."""
+        q, logging = self.query, self.log
+        ClientGone = self.client_gone
+        cid = chat["id"]
+        warns, gone = [], [False]
+        def em(o):
+            if o.get("t") == "warn": warns.append(o.get("x"))
+            try:
+                emit(o)
+            except OSError:
+                gone[0] = True; raise ClientGone()
+        def soft(o):  # событие, потеря которого не критична
+            try: em(o)
+            except ClientGone: pass
+        content = think = ""; src = []; stats = {}; t_ctx = t_first = None; t_start = time.time()
+        done_reason = gen_error = None; prompt_tokens = None; think_param_sent = False; sent_chars = 0
+        try:
+            try:
+                history_cap = max(600, int(int(settings["num_ctx"]) * self.calibration.cpt(settings["chat_model"])[0] * 0.22))
+                prev = trim_history(prev, history_cap)
+                ctx, src = self.context_builder.build(chat, txt, prev, em, settings); t_ctx = round(time.time() - t_start, 1)
+            except Exception as e:
+                ctx = ""; src = []; em({"t": "warn", "x": f"Поиск по документам не выполнен: {e}"})
+            if src: em({"t": "src", "x": compact_sources(src)})
+            msgs = [{"role": "system", "content": settings["system_prompt"] + "\n\n" + ABBR_RULE}]
+            for pm in prev:
+                cc = _strip_think(pm["content"])
+                if cc: msgs.append({"role": pm["role"], "content": cc})
+            msgs.append({"role": "user", "content": (ctx + "\n\nВОПРОС: " if ctx else "") + txt})
+            sent_chars = sum(len(m["content"]) for m in msgs)   # для калибровки «символов на токен» по prompt_eval_count
+            o = {k: settings[k] for k in ("temperature", "top_p", "top_k", "min_p", "repeat_penalty", "num_ctx", "num_predict")}
+            if settings["seed"] is not None and int(settings["seed"]) >= 0: o["seed"] = int(settings["seed"])
+            pl = {"model": settings["chat_model"], "messages": msgs, "stream": True, "think": bool(settings["think"]), "keep_alive": settings["keep_alive"], "options": o}
+            think_param_sent = bool(pl.get("think"))
+            logging.info("Chat request: model=%s think_requested=%s num_ctx=%s", settings["chat_model"], bool(settings["think"]), o.get("num_ctx"))
+            self.acquire_ollama()   # очередь к Ollama с таймаутом; чат обгоняет фоновую индексацию и проверку
+            try:
+                try: r = self.oll("/api/chat", pl)
+                except RuntimeError as e:
+                    if "think" not in str(e): raise
+                    pl.pop("think"); think_param_sent = False
+                    logging.warning("Ollama не приняла параметр think; запрос отправлен без него")
+                    r = self.oll("/api/chat", pl)  # старая версия Ollama без параметра think
+                with r:
+                    for line in r:
+                        if not line.strip(): continue
+                        j = json.loads(line)
+                        if j.get("error"): raise RuntimeError(str(j["error"]))   # ошибка Ollama посреди потока (нехватка памяти и т.п.)
+                        mm = j.get("message") or {}
+                        if t_first is None and (mm.get("thinking") or mm.get("content")): t_first = round(time.time() - t_start, 1)
+                        if mm.get("thinking"): think += mm["thinking"]; em({"t": "think", "x": mm["thinking"]})
+                        if mm.get("content"): content += mm["content"]; em({"t": "tok", "x": mm["content"]})
+                        if j.get("done"):
+                            done_reason = j.get("done_reason"); prompt_tokens = j.get("prompt_eval_count")
+                            if j.get("eval_duration"):
+                                stats = {"n": j.get("eval_count"), "prompt": prompt_tokens, "tps": round(j["eval_count"] / j["eval_duration"] * 1e9, 1), "ctx": int(settings["num_ctx"]), "ctx_s": t_ctx, "ttft": t_first, "rq": settings.get("_rq"), "rr": settings.get("_rr"), "bud": settings.get("_bud")}
+            finally:
+                self.release_ollama()
+        except ClientGone:
+            pass                                           # клиент нажал «Стоп» / закрыл вкладку
+        except (BrokenPipeError, ConnectionError):
+            gone[0] = True
+        except Exception as e:
+            gen_error = str(e) or e.__class__.__name__
+            soft({"t": "err", "x": gen_error})
+        disconnected = gone[0]
+        if not disconnected and not gen_error:
+            if done_reason == "length":
+                soft({"t": "warn", "x": "Ответ оборван: достигнут лимит токенов или контекста. Увеличьте num_ctx / «Макс. токенов ответа» или сократите историю."})
+            if prompt_tokens and prompt_tokens >= int(settings["num_ctx"]) * 0.97:
+                soft({"t": "warn", "x": "Контекст заполнен почти полностью: Ollama могла отбросить начало запроса (в том числе часть документов). Увеличьте num_ctx."})
+            elif prompt_tokens and stats.get("n") and prompt_tokens + stats["n"] >= int(settings["num_ctx"]) * 0.98:
+                # Бюджет теперь считается по замерам, поэтому честно сообщаем, если запас под размышления оказался мал.
+                soft({"t": "warn", "x": f"Окно контекста заполнено полностью (промпт {prompt_tokens} + ответ {stats['n']} из {int(settings['num_ctx'])} токенов): "
+                                        "Ollama могла сдвинуть контекст и потерять начало запроса. Запас под ответ скорректируется автоматически; "
+                                        "при повторении увеличьте num_ctx или отключите режим размышления."})
+            if sent_chars and prompt_tokens:
+                self.calibration.record(settings["chat_model"], sent_chars, prompt_tokens, stats.get("n"), int(settings["num_ctx"]))
+        if settings.get("think"):
+            think_channel_received = bool(think.strip() or re.search(r"<think\b", content, re.I))
+            stats["think_requested"] = True
+            stats["think_param_sent"] = bool(think_param_sent)
+            stats["think_channel_received"] = think_channel_received
+            if not think_param_sent or not think_channel_received:
+                stats["think_note"] = ("Ollama не подтвердила отдельный канал размышления. Проверьте совместимость версии Ollama и шаблона qwen3:8b; переключатель сам по себе не гарантирует Think.")
+                logging.warning("Think not confirmed: param_sent=%s channel_received=%s", think_param_sent, think_channel_received)
+            else:
+                logging.info("Think confirmed: separate reasoning channel received")
+        mid = None
+        if content or think:
+            # Прерванный («Стоп») и оборванный ошибкой ответ тоже сохраняются — пользователь не теряет уже сгенерированное.
+            if disconnected: stats["stopped"] = True
+            if gen_error: stats["error"] = gen_error[:300]
+            if done_reason: stats["done_reason"] = done_reason
+            if warns: stats["warnings"] = warns[-6:]
+            verify_async = False
+            if content.strip() and not disconnected and not gen_error and settings.get("verify_answers", True):
+                if src:
+                    verify_async = True; stats["verifying"] = True
+                elif q("SELECT 1 FROM documents WHERE project_id=? AND status='ready' LIMIT 1", (chat["project_id"],)):
+                    stats["verification"] = {"status": "no_sources", "summary": "Источники не найдены. Ответ не подтверждён документами проекта.", "claims": []}
+            mid = q("INSERT INTO messages(chat_id,role,content,thinking,sources,stats,created) VALUES(?,?,?,?,?,?,?)",
+                    (cid, "assistant", content, think, json.dumps(compact_sources(src), ensure_ascii=False), json.dumps(stats, ensure_ascii=False), time.time()), True)
+            if verify_async:
+                # Проверка идёт в фоне: ответ и «Готово» отправляются сразу, интерфейс не блокируется, результат приходит опросом.
+                try:
+                    self.verification.start(mid, content, src, settings)
+                except Exception as exc:
+                    stats.pop("verifying", None)
+                    stats["verification"] = {
+                        "status": "error",
+                        "summary": f"Не удалось запустить проверку ответа: {str(exc)[:250]}",
+                        "claims": [],
+                    }
+                    q("UPDATE messages SET stats=? WHERE id=?",
+                      (json.dumps(stats, ensure_ascii=False), mid))
+                    logging.exception("Не удалось запустить фоновую проверку ответа")
+        if not disconnected:
+            soft({"t": "done", "stats": stats, "id": mid})
+        return stats, mid, disconnected

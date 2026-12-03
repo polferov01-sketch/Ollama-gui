@@ -145,19 +145,23 @@
 Переменные окружения: `QWEN_PORT` — порт; `QWEN_DATA_DIR` — папка данных (по умолчанию `data/` рядом с `app.py`).
 
 ## Структура
-- `app.py` — точка запуска.
-- `core/engine.py` — сервер и API, обработка документов, SQLite/RAG, слой Ollama, логика чатов.
+Подробная схема модулей и правила границ — в `ARCHITECTURE.md`.
+- `app.py` — точка запуска; жизненный цикл — `core/application.py`.
+- `core/engine.py` — корень композиции: создаёт и связывает объекты модулей, регистрирует маршруты, хранит адаптеры для совместимости. Бизнес-логики не содержит.
+- `core/database.py`, `settings.py`, `settings_service.py`, `ollama_client.py` — SQLite, настройки, клиент Ollama.
+- `core/document_extraction.py`, `document_processing.py`, `document_analysis.py`, `abbyy.py` — извлечение/OCR, очередь и индексация, полный анализ.
+- `core/knowledge/` — гибридный поиск (SQLite FTS5 + эмбеддинги) и reranker.
+- `core/chat.py`, `answer_verification.py` — контекст RAG, калибровка бюджета, отправка в чат и генерация ответа, проверка ответов.
+- `core/http_server.py`, `http_routes.py` — HTTP-транспорт и все маршруты API.
 - `core/textutil.py` — чистые функции обработки текста (чанкинг, якоря, эвристики OCR). Без БД и сети — покрыты тестами.
-- `web/templates/index.html`, `web/static/{style.css,md.js,app.js}` — интерфейс. `md.js` — безопасный Markdown-рендерер (код, таблицы, списки, формулы).
-- `tests/` — тесты (см. ниже). `data/` — БД, настройки, документы, логи; создаётся автоматически.
+- `web/templates/index.html`, `web/static/{style.css,md.js,app.js}` — интерфейс. `md.js` — безопасный Markdown-рендерер.
+- `tests/` — тесты. `data/` — БД, настройки, документы, логи; создаётся автоматически.
 
 ## Тесты
 В v5.4 добавлены регрессионные проверки строгого TSV, UTF-8, смешения кириллицы/латиницы, выбора русского прохода и отсутствия склейки альтернативных результатов. В текущей среде: 56 Python-тестов и 13 проверок Markdown; реальный Tesseract smoke-тест для английского и русского прошёл. Браузерный smoke-тест требует установленного Chromium.
 
 ```
 python -m unittest discover -s tests -t . -v     # юнит- и интеграционные (на мок-Ollama, без модели и сети)
-node tests/md_test.js                            # рендерер Markdown
-python -m tests.ui_smoke                         # браузерный смоук-тест (нужны playwright + chromium)
 ```
 
 ## Обновление с v3/v4

@@ -4,5 +4,6 @@ Pillow>=10.0        # предобработка сканов перед OCR (б
 PyMuPDF>=1.24       # чтение PDF
 openpyxl>=3.1       # чтение XLSX
 # Необязательно:
+# opencv-python-headless  # адаптивная бинаризация для OCR; без него используется упрощённый порог Pillow (качество распознавания сканов с неровным фоном ниже)
 # pywin32           # только Windows: чтение старых .doc через установленный Word (иначе — LibreOffice/antiword)
 # Ollama, Tesseract и (по желанию) ABBYY FineReader устанавливаются отдельно, не через pip.

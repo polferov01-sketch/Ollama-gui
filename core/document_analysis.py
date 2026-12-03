@@ -9,6 +9,39 @@ import threading
 import time
 
 
+ANALYSIS_SYSTEM_PROMPT = (
+    "Ты анализируешь техническую документацию. Используй только предоставленный текст. "
+    "Не додумывай отсутствующие сведения. Сохраняй обозначения, числа, единицы измерения и условия. "
+    "Если данных нет, прямо укажи это."
+)
+
+
+def analysis_chat(prompt, settings, *, oll, acquire_ollama, release_ollama):
+    """Один запрос к чат-модели для анализа документа; зависимости от Ollama передаются явно."""
+    options = {"temperature": 0.2, "top_p": 0.85, "num_ctx": int(settings.get("num_ctx", 8192)),
+               "num_predict": min(1200, max(700, int(settings.get("num_predict", 1000) or 1000)))}
+    payload = {"model": settings["chat_model"], "stream": False, "think": False,
+               "messages": [{"role": "system", "content": ANALYSIS_SYSTEM_PROMPT},
+                            {"role": "user", "content": prompt}],
+               "options": options, "keep_alive": settings.get("keep_alive", "30m")}
+    acquire_ollama()
+    try:
+        try:
+            with oll("/api/chat", payload, t=900, lock=False) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        except RuntimeError as exc:
+            if "think" not in str(exc): raise
+            payload.pop("think", None)
+            with oll("/api/chat", payload, t=900, lock=False) as response:
+                data = json.loads(response.read().decode("utf-8"))
+    finally:
+        release_ollama()
+    message = (data.get("message") or {}).get("content", "").strip()
+    if not message:
+        raise RuntimeError("Модель вернула пустой результат анализа")
+    return message
+
+
 class DocumentAnalyzer:
     """Координирует фоновый анализ документа и сохранение промежуточных результатов."""
 

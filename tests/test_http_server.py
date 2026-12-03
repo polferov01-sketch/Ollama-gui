@@ -6,7 +6,7 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 
-from core.http_server import BadRequest, RouteRegistry, create_handler, serialize_by_key
+from core.http_server import RouteRegistry, create_handler, serialize_by_key
 
 
 class HttpServerTests(unittest.TestCase):

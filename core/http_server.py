@@ -7,8 +7,9 @@
 import json
 import logging
 import re
+import os
 import threading
-from http.server import BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 
@@ -225,3 +226,12 @@ def create_handler(routes, max_json_bytes, logger=None):
         do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = go
 
     return H
+
+
+def make_server(handler, default_port, host="127.0.0.1"):
+    """Порт из QWEN_PORT или default_port; если занят — пробуем следующие 10. Только локальный адрес."""
+    base = int(os.environ.get("QWEN_PORT") or default_port); last = None
+    for port in range(base, base + 11):
+        try: return ThreadingHTTPServer((host, port), handler), port
+        except OSError as e: last = e
+    raise SystemExit(f"Не удалось занять порт {base}–{base + 10}: {last}")

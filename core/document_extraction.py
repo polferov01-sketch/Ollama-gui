@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import zipfile
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -73,6 +74,7 @@ class DocumentExtractor:
         self.max_docx_unpacked = max_docx_unpacked
         self.max_xlsx_cells = max_xlsx_cells
         self._ctx = threading.local()
+        self._tess_cache = {"key": None, "t": 0.0, "ok": False, "langs": []}
 
 
     def _skew(self, im):
@@ -104,11 +106,11 @@ class DocumentExtractor:
     def _ocr_variants(self, data, ext=".png"):
         """Создаёт независимые варианты изображения; исходник всегда остаётся первым."""
         variants = [(data, ext, "original")]
-        if not self.has_pil:
-            return variants
+        if not self.has_pil or not self.settings.get("ocr_preprocess"):
+            return variants   # настройка «Предобработка сканов» выключена или нет Pillow: только исходное изображение
         try:
             import io
-            from PIL import Image, ImageOps, ImageEnhance, ImageFilter
+            from PIL import Image, ImageOps, ImageEnhance
             src = Image.open(io.BytesIO(data)).convert("L")
             # Вариант 1: мягкая коррекция контраста и резкости без бинаризации.
             enhanced = ImageOps.autocontrast(src, cutoff=1)
@@ -293,6 +295,22 @@ class DocumentExtractor:
 
     # ───────────────────────── ABBYY FineReader (FineCmd.exe) ─────────────────────────
 
+
+    def tesseract_info(self):
+        """Результат `tesseract --list-langs` кэшируется на минуту: статус опрашивается интерфейсом регулярно."""
+        cache = self._tess_cache
+        key = self.settings["tesseract_cmd"]
+        if cache["key"] == key and time.time() - cache["t"] < 60:
+            return cache["ok"], cache["langs"]
+        ok, langs = False, []
+        try:
+            r = subprocess.run([key, "--list-langs"], capture_output=True, timeout=10, creationflags=self.nowin)
+            ok = r.returncode == 0
+            langs = [l.strip() for l in r.stdout.decode("utf-8", "replace").splitlines()[1:] if l.strip()]
+        except Exception:
+            pass
+        cache.update(key=key, t=time.time(), ok=ok, langs=langs)
+        return ok, langs
 
     def _abbyy_exe(self, ):
         return self.abbyy.find_finecmd(self.settings.get("abbyy_cmd", ""))

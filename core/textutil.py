@@ -1,6 +1,7 @@
 """Чистые функции обработки текста: нормализация, разбиение на чанки, якоря/идентификаторы, эвристики OCR.
 Не зависят от БД, настроек и Ollama — поэтому их легко тестировать (см. tests/)."""
 import json
+import math
 import re
 
 def _strip_think(text):
@@ -595,3 +596,19 @@ def _json_object_from_text(raw):
                     if isinstance(obj, dict): return obj
                     raise e
     raise ValueError("JSON-объект в ответе модели обрезан или не закрыт")
+
+
+def compact_sources(src, limit=600):
+    """Для хранения и показа: текст источника режется до превью (целые документы и длинные чанки не раздувают БД)."""
+    out = []
+    for s in src or []:
+        d = dict(s); t = str(d.get("text") or "")
+        d["text"] = t if len(t) <= limit else t[:limit].rstrip() + "…"
+        out.append(d)
+    return out
+
+
+def normalize_vector(v):
+    """L2-нормализация вектора эмбеддинга (нулевой вектор не делится на ноль)."""
+    n = math.sqrt(sum(x * x for x in v)) or 1.0
+    return [x / n for x in v]

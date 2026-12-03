@@ -5,6 +5,7 @@ The settings mapping is shared with the application so runtime setting updates
 take effect without recreating the client.
 """
 import json
+import subprocess
 import threading
 import time
 import urllib.error
@@ -81,6 +82,8 @@ class OllamaClient:
         self.lock_wait = lock_wait
         self.interactive_waiters = [0]
         self.interactive_guard = threading.Lock()
+        self._ps_cache = {"t": 0.0, "v": None}
+        self._gpu_cache = {"t": 0.0, "v": None, "ttl": 5.0}
 
     def acquire(self, background=False, wait=None):
         """Acquire access; background work waits while an interactive call is queued."""
@@ -181,3 +184,45 @@ class OllamaClient:
             output.extend(batch)
 
         return output
+
+    def loaded_models(self):
+        """Модели в памяти Ollama по GET /api/ps (поля size, size_vram, context_length — по документации Ollama).
+        Показывает реальное размещение GPU/CPU: gpu_pct < 100 значит, что часть модели ушла в оперативную память.
+        Кэш 3 с. None — Ollama не ответила; [] — моделей в памяти нет. Не ждёт шлюз генерации (lock=False)."""
+        cache = self._ps_cache
+        if time.time() - cache["t"] < 3:
+            return cache["v"]
+        out = None
+        try:
+            with self.request("/api/ps", t=3, lock=False) as response:
+                data = json.loads(response.read())
+            out = []
+            for x in data.get("models") or []:
+                size, vram = int(x.get("size") or 0), int(x.get("size_vram") or 0)
+                out.append({"name": x.get("name") or x.get("model") or "?", "size": size, "size_vram": vram,
+                            "gpu_pct": round(100 * min(vram, size) / size) if size > 0 else None,
+                            "ctx": x.get("context_length")})   # у старых версий Ollama поля может не быть
+        except Exception:
+            out = None
+        cache.update(t=time.time(), v=out)
+        return out
+
+    def gpu_info(self):
+        """Объём и занятость видеопамяти через nvidia-smi (идёт с драйвером NVIDIA). Нет утилиты или ошибка — None.
+        Кэш 5 с; при отсутствии nvidia-smi повторная проверка раз в минуту."""
+        cache = self._gpu_cache
+        if time.time() - cache["t"] < cache["ttl"]:
+            return cache["v"]
+        value = None
+        try:
+            result = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,memory.total,memory.used", "--format=csv,noheader,nounits"],
+                capture_output=True, timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if result.returncode == 0:
+                name, total, used = result.stdout.decode("utf-8", "replace").strip().splitlines()[0].rsplit(",", 2)
+                value = {"name": name.strip(), "total_mb": int(total), "used_mb": int(used)}
+        except Exception:
+            value = None
+        cache.update(t=time.time(), v=value, ttl=5.0 if value else 60.0)
+        return value
