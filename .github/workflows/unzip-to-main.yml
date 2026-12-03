@@ -6,7 +6,7 @@ on:
       archive_path:
         description: "Path to ZIP in the selected source branch"
         required: true
-        default: "incoming/Ollama-gui.zip"
+        default: "incoming/Ollama-gui-refactor-modular-structure (3).zip"
         type: string
       target_branch:
         description: "Branch that receives the extracted project"
@@ -18,6 +18,7 @@ on:
       - upload/archive-input-2026-12-03
     paths:
       - "incoming/*.zip"
+      - "incoming/RETRY"
 
 permissions:
   contents: write
@@ -41,7 +42,7 @@ jobs:
           PUSH_BRANCH: ${{ github.ref_name }}
         run: |
           if [[ "$EVENT_NAME" == "push" ]]; then
-            echo "archive_path=incoming/Ollama-gui.zip" >> "$GITHUB_OUTPUT"
+            echo "archive_path=incoming/Ollama-gui-refactor-modular-structure (3).zip" >> "$GITHUB_OUTPUT"
             echo "target_branch=release/archive-2026-12-03" >> "$GITHUB_OUTPUT"
           else
             echo "archive_path=$INPUT_ARCHIVE" >> "$GITHUB_OUTPUT"
