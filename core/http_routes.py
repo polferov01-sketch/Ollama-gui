@@ -691,15 +691,19 @@ def register_diagnostics_routes(registry, *, diagnostics):
     def diagnostics_export(h, _m, _qs):
         try:
             path = diagnostics.export_zip()
-            with open(path, "rb") as stream:
-                body = stream.read()
+            size = os.path.getsize(path)
             h.send_response(200)
             h.send_header("Content-Type", "application/zip")
             h.send_header("Content-Disposition", 'attachment; filename="ollama-gui-diagnostics.zip"')
-            h.send_header("Content-Length", str(len(body)))
+            h.send_header("Content-Length", str(size))
             h.send_header("Cache-Control", "no-store")
             h.end_headers()
-            h.wfile.write(body)
+            with open(path, "rb") as stream:
+                while True:
+                    chunk = stream.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    h.wfile.write(chunk)
         except Exception as error:
             h.js({"error": "Не удалось сформировать архив: " + str(error)}, 500)
 
