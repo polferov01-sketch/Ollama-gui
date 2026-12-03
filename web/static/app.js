@@ -998,12 +998,67 @@ $("#ssave").onclick = guard(async () => {
   }
 });
 
+/* ───────────── подробная диагностика ───────────── */
+let diagnosticStatus = { enabled: false, session_id: null };
+async function refreshDiagnostics() {
+  const s = await api("diagnostics");
+  diagnosticStatus = s;
+  $("#diag-enabled").checked = !!s.enabled;
+  $("#diag-export").disabled = !s.session_id;
+  $("#diag-state").innerHTML = s.enabled
+    ? '<span class="ok">● Сбор событий включён</span> — можно воспроизводить проблему.'
+    : '<span class="dim">● Сбор событий выключен</span>';
+  $("#diag-session").textContent = s.session_id
+    ? "Идентификатор сессии: " + s.session_id
+    : "Сессия диагностики не создана. Включите сбор перед проверкой.";
+  return s;
+}
+$("#bdiag").onclick = guard(async () => {
+  await refreshDiagnostics();
+  $("#diagdlg").showModal();
+});
+$("#diag-enabled").onchange = guard(async () => {
+  const enabled = $("#diag-enabled").checked;
+  $("#diag-enabled").disabled = true;
+  try {
+    await api("diagnostics", "POST", { enabled });
+    await refreshDiagnostics();
+    toast(enabled ? "Подробная диагностика включена" : "Сбор диагностических событий остановлен");
+  } catch (e) {
+    $("#diag-enabled").checked = !enabled;
+    throw e;
+  } finally { $("#diag-enabled").disabled = false; }
+});
+$("#diag-export").onclick = guard(async () => {
+  if (!diagnosticStatus.session_id) throw new Error("Нет сессии диагностики для экспорта");
+  const b = $("#diag-export");
+  b.disabled = true; b.textContent = "Формирование архива…";
+  try {
+    const response = await fetch("/api/diagnostics/export", { cache: "no-store" });
+    if (!response.ok) {
+      let detail = {};
+      try { detail = await response.json(); } catch (_) {}
+      throw new Error(detail.error || "Не удалось скачать архив (HTTP " + response.status + ")");
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url; link.download = "ollama-gui-diagnostics.zip";
+    document.body.append(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast("Диагностический архив подготовлен");
+  } finally {
+    b.textContent = "Скачать диагностический архив ZIP";
+    b.disabled = !diagnosticStatus.session_id;
+  }
+});
+
 /* ───────────── запуск ───────────── */
 (async () => {
   try {
     await loadProjects(); await loadChats();
     chats.length ? await open_(chats[0].id) : await newChat();
-    loadDocs().catch(fail); status().catch(() => {});
+    loadDocs().catch(fail); status().catch(() => {}); refreshDiagnostics().catch(() => {});
   } catch (e) { fail(e); }
   setInterval(() => { if (!document.hidden) status().catch(() => {}); }, 15000);
 })();

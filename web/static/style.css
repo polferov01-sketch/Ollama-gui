@@ -181,3 +181,14 @@ dialog.analysisdlg{width:min(1100px,96vw);max-height:94dvh;padding:0}
 .analysis-result h3{margin:0 0 8px}.analysis-result pre{white-space:pre-wrap;overflow-wrap:anywhere;font-family:inherit;font-size:13px;line-height:1.6;margin:8px 0}
 .analysis-result details{border-top:1px solid var(--ln);padding-top:9px}.analysis-result article{padding:9px 0;border-bottom:1px solid var(--ln)}
 .analysis-actions{padding:10px 18px;border-top:1px solid var(--ln)}
+
+/* ───────────── окно подробной диагностики ───────────── */
+dialog.diagdlg{width:min(680px,94vw);max-height:92dvh;padding:0}
+.diag-shell{display:flex;flex-direction:column}
+.diag-body{padding:16px 18px}
+.diag-body p{font-size:13px;line-height:1.6}
+.diag-state{padding:10px 12px;border:1px solid var(--ln);border-radius:7px;background:var(--bg);font-size:13px}
+.diag-toggle{justify-content:flex-start;margin:14px 0;font-weight:600}
+.diag-toggle input{width:18px;height:18px;accent-color:var(--ac)}
+.diag-actions{padding:10px 18px;border-top:1px solid var(--ln)}
+@media(max-width:480px){.diag-actions{flex-wrap:wrap}.diag-actions button{flex:1}}

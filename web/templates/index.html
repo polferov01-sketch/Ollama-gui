@@ -16,6 +16,7 @@
   <div id="chats" role="list"></div>
   <div id="st" aria-live="polite"></div>
   <button id="bset">Настройки модели</button>
+  <button id="bdiag">Диагностика</button>
  </aside>
  <main>
   <header>
@@ -150,6 +151,20 @@
   <div class="btnrow wrap"><button type="button" id="p1">С размышлением</button><button type="button" id="p2">Без размышления</button><button type="button" id="p3">Сбросить всё</button></div>
   <div class="dlgbtns"><button type="button" data-close>Закрыть</button><button class="p" type="button" id="ssave">Сохранить</button></div>
  </form>
+</dialog>
+
+<dialog id="diagdlg" class="diagdlg">
+ <div class="diag-shell">
+  <div class="dbtop"><div><b>Диагностика RAG и обработки документов</b><small class="dim">Локальный сбор событий для последующего анализа</small></div><button type="button" data-close aria-label="Закрыть диагностику">✕</button></div>
+  <div class="diag-body">
+   <div id="diag-state" class="diag-state" role="status" aria-live="polite">Загрузка состояния…</div>
+   <p class="dim">Включите сбор перед воспроизведением проблемы. Диагностика записывает вопросы, историю, настройки, найденный контекст, источники, запросы к Ollama, ответы и ошибки обработки документов.</p>
+   <div class="notice err">Внимание: экспортируемый архив может содержать персональные и конфиденциальные данные из чатов, документов, базы знаний и настроек. Перед передачей архива проверьте его содержимое.</div>
+   <label class="diag-toggle"><input type="checkbox" id="diag-enabled"><span>Включить подробную диагностику</span></label>
+   <small id="diag-session" class="dim">Сессия диагностики не создана.</small>
+  </div>
+  <div class="dlgbtns diag-actions"><button type="button" data-close>Закрыть</button><button type="button" id="diag-export" class="p" disabled>Скачать диагностический архив ZIP</button></div>
+ </div>
 </dialog>
 
 <div id="toast" role="status" aria-live="polite"></div>
