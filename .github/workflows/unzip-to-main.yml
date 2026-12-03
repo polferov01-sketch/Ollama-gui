@@ -18,6 +18,7 @@ on:
       - upload/archive-input-2026-12-03
     paths:
       - "incoming/*.zip"
+      - "incoming/RETRY"
 
 permissions:
   contents: write
