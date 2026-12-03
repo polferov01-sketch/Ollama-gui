@@ -254,7 +254,7 @@ class DocumentProcessor:
         def progress(message):
             self.check_cancel(doc_id)
             if self.diagnostics is not None:
-                self.diagnostics.record("document.progress", document_id=doc_id, name=name if 'name' in locals() else document.get("name"), progress=message)
+                self.diagnostics.record("document.progress", document_id=doc_id, name=document.get("name"), progress=message)
             if saved is not None:
                 self.query("UPDATE documents SET progress=? WHERE id=?", (message, doc_id))
             else:
