@@ -8,6 +8,7 @@ import logging
 import re
 import sqlite3
 import time
+import uuid
 
 from core.knowledge import SearchRequest
 from core.textutil import _merge_adjacent_chunks, _strip_think, _terms, compact_sources
@@ -751,7 +752,7 @@ class ChatService:
 
     def __init__(self, *, query, database, context_builder, calibration, oll,
                  acquire_ollama, release_ollama, verification, client_gone,
-                 logger=logging):
+                 logger=logging, diagnostics=None):
         self.query = query
         self.database = database
         self.context_builder = context_builder
@@ -762,6 +763,7 @@ class ChatService:
         self.verification = verification
         self.client_gone = client_gone
         self.log = logger
+        self.diagnostics = diagnostics
 
     def save_user_message(self, chat, text, settings):
         """Атомарно сохраняет вопрос и обновляет чат; возвращает очищенную историю ДО этого вопроса.
@@ -803,6 +805,14 @@ class ChatService:
         q, logging = self.query, self.log
         ClientGone = self.client_gone
         cid = chat["id"]
+        request_id = uuid.uuid4().hex
+        def diag(event, **data):
+            try:
+                if self.diagnostics is not None:
+                    self.diagnostics.record(event, request_id=request_id, chat_id=cid, **data)
+            except Exception:
+                logging.exception("Ошибка диагностического сбора чата")
+        diag("chat.start", question=txt, history=prev, settings=dict(settings))
         warns, gone = [], [False]
         def em(o):
             if o.get("t") == "warn": warns.append(o.get("x"))
@@ -820,6 +830,7 @@ class ChatService:
                 history_cap = max(600, int(int(settings["num_ctx"]) * self.calibration.cpt(settings["chat_model"])[0] * 0.22))
                 prev = trim_history(prev, history_cap)
                 ctx, src = self.context_builder.build(chat, txt, prev, em, settings); t_ctx = round(time.time() - t_start, 1)
+                diag("rag.context_ready", context=ctx, sources=src, elapsed_seconds=t_ctx)
             except Exception as e:
                 ctx = ""; src = []; em({"t": "warn", "x": f"Поиск по документам не выполнен: {e}"})
             if src: em({"t": "src", "x": compact_sources(src)})
@@ -833,6 +844,7 @@ class ChatService:
             if settings["seed"] is not None and int(settings["seed"]) >= 0: o["seed"] = int(settings["seed"])
             pl = {"model": settings["chat_model"], "messages": msgs, "stream": True, "think": bool(settings["think"]), "keep_alive": settings["keep_alive"], "options": o}
             think_param_sent = bool(pl.get("think"))
+            diag("ollama.request", payload=pl)
             logging.info("Chat request: model=%s think_requested=%s num_ctx=%s", settings["chat_model"], bool(settings["think"]), o.get("num_ctx"))
             self.acquire_ollama()   # очередь к Ollama с таймаутом; чат обгоняет фоновую индексацию и проверку
             try:
@@ -916,6 +928,8 @@ class ChatService:
                     q("UPDATE messages SET stats=? WHERE id=?",
                       (json.dumps(stats, ensure_ascii=False), mid))
                     logging.exception("Не удалось запустить фоновую проверку ответа")
+        diag("chat.finished", answer=content, thinking=think, stats=stats, error=gen_error,
+             disconnected=disconnected, message_id=mid, duration_seconds=round(time.time() - t_start, 3))
         if not disconnected:
             soft({"t": "done", "stats": stats, "id": mid})
         return stats, mid, disconnected

@@ -672,6 +672,44 @@ def register_message_routes(registry, *, query, active_project_id, fix_stats):
     return message_rate, message_get, feedback, chat_export
 
 
+def register_diagnostics_routes(registry, *, diagnostics):
+    """Управление подробной диагностикой и безопасная отдача ZIP-архива."""
+
+    @registry.route("GET", "/api/diagnostics")
+    def diagnostics_status(h, _m, _qs):
+        h.js(diagnostics.status())
+
+    @registry.route("POST", "/api/diagnostics")
+    def diagnostics_toggle(h, _m, _qs):
+        payload = h.jbody()
+        enabled = payload.get("enabled")
+        if not isinstance(enabled, bool):
+            return h.js({"error": "Параметр enabled должен быть boolean"}, 400)
+        h.js(diagnostics.set_enabled(enabled))
+
+    @registry.route("GET", "/api/diagnostics/export")
+    def diagnostics_export(h, _m, _qs):
+        try:
+            path = diagnostics.export_zip()
+            size = os.path.getsize(path)
+        except Exception as error:
+            return h.js({"error": "Не удалось сформировать архив: " + str(error)}, 500)
+        h.send_response(200)
+        h.send_header("Content-Type", "application/zip")
+        h.send_header("Content-Disposition", 'attachment; filename="ollama-gui-diagnostics.zip"')
+        h.send_header("Content-Length", str(size))
+        h.send_header("Cache-Control", "no-store")
+        h.end_headers()
+        with open(path, "rb") as stream:
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.wfile.write(chunk)
+
+    return diagnostics_status, diagnostics_toggle, diagnostics_export
+
+
 def register_chat_send_route(registry, *, query, active_project_id, chat_service, settings, serialize):
     """Отправка вопроса в чат: NDJSON-поток событий. Генерация — в core.chat.ChatService."""
 
